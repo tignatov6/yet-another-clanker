@@ -14,6 +14,7 @@
 //   css_yca_status               -- mode, sidecar reachability, queue sizes
 //   css_yca_leftsign 1|-1        -- flip derived left_move sign if needed
 //   css_yca_threshold 0..1       -- button probability threshold (buttons mode)
+//   css_yca_absangles 0|1        -- full-mode experiment: network-owned absolute angles
 //
 // Modes:
 //   shadow  : no interference; predictions shown to the watched player.
@@ -73,6 +74,8 @@ public class ClankerPlugin : BasePlugin
     private int _lastReplyTick = -1;
     private long _stepsApplied;    // full-mode steps written into bot cmds
     private long _stepsFallback;   // full-mode ticks left to the bot AI (empty queue)
+    private bool _absAngles;       // full-mode experiment: absolute accumulated angles (css_yca_absangles)
+    private readonly Dictionary<int, float[]> _absAngleBySlot = new(); // slot -> [pitch, yaw] (guarded by _mapLock)
     private DateTime _lastReplyUtc = DateTime.MinValue;
     private int _errorLogTick = -100;
 
@@ -84,6 +87,7 @@ public class ClankerPlugin : BasePlugin
         AddCommand("css_yca_status", "Clanker status", CmdStatus);
         AddCommand("css_yca_leftsign", "Clanker derived left_move sign: 1 or -1", CmdLeftSign);
         AddCommand("css_yca_threshold", "Clanker button threshold 0..1", CmdThreshold);
+        AddCommand("css_yca_absangles", "Absolute-angle experiment for full mode: 0|1", CmdAbsAngles);
         AddCommand("css_yca_help", "Clanker help", (p, c) => Reply(c, HelpText()));
 
         _cts = new CancellationTokenSource();
@@ -116,7 +120,7 @@ public class ClankerPlugin : BasePlugin
     private static string HelpText() =>
         "yca: css_yca_mode shadow|angles|buttons|full|off | " +
         "css_yca_watch <slot|off> | css_yca_status | " +
-        "css_yca_leftsign 1|-1 | css_yca_threshold <0..1> | " +
+        "css_yca_leftsign 1|-1 | css_yca_threshold <0..1> | css_yca_absangles 0|1 | " +
         "full = rewrite bot usercmd via PlayerRunCommand detour (Linux; bots only)";
 
     private static void Reply(CommandInfo info, string msg) =>
@@ -156,6 +160,24 @@ public class ClankerPlugin : BasePlugin
         else Reply(info, "usage: css_yca_leftsign 1|-1");
     }
 
+    private void CmdAbsAngles(CCSPlayerController? player, CommandInfo info)
+    {
+        var arg = info.GetArg(1).Trim().ToLowerInvariant();
+        if (arg is "1" or "on" or "true")
+        {
+            _absAngles = true;
+            lock (_mapLock) { _absAngleBySlot.Clear(); }
+            Reply(info, "absangles = on (full-mode experiment: network owns the heading; expect drift)");
+        }
+        else if (arg is "0" or "off" or "false")
+        {
+            _absAngles = false;
+            lock (_mapLock) { _absAngleBySlot.Clear(); }
+            Reply(info, "absangles = off (AI-base angles + predicted deltas)");
+        }
+        else Reply(info, $"unknown arg '{arg}'. Use 1|0");
+    }
+
     private void CmdThreshold(CCSPlayerController? player, CommandInfo info)
     {
         if (float.TryParse(info.GetArg(1), out var v) && v >= 0f && v <= 1f)
@@ -181,6 +203,7 @@ public class ClankerPlugin : BasePlugin
             $"last_reply_tick={_lastReplyTick} reply_age_s={age} " +
             $"queued_steps={queued} applied={Interlocked.Read(ref _stepsApplied)} " +
             $"fallback={Interlocked.Read(ref _stepsFallback)} " +
+            $"absangles={(_absAngles ? "on" : "off")} " +
             $"full_hook={(_runCommandHook != null ? "on" : "off")} " +
             $"sidecar=127.0.0.1:{_sidecarPort}");
     }
@@ -421,6 +444,14 @@ public class ClankerPlugin : BasePlugin
         {
             _servicesToSlot.Clear();
             foreach (var kv in fresh) _servicesToSlot[kv.Key] = kv.Value;
+            // Dead/respawned bots restart their absolute-angle accumulation
+            // from the AI cmd angles instead of a stale pre-death heading.
+            if (_absAngles && _absAngleBySlot.Count > 0)
+            {
+                var alive = new HashSet<int>(fresh.Values);
+                foreach (var s in new List<int>(_absAngleBySlot.Keys))
+                    if (!alive.Contains(s)) _absAngleBySlot.Remove(s);
+            }
         }
     }
 
@@ -521,13 +552,37 @@ public class ClankerPlugin : BasePlugin
         WriteF(basePtr, BaseLeftOff, Math.Clamp(step[3] * _leftSign, -1f, 1f));
         OrHasBits(basePtr, PbImplHasBitsOff, 0x40u | 0x80u); // forwardmove|leftmove present
 
-        // View angles: command angles + predicted delta, mirrored into
-        // every input-history entry so interp/shooting agree.
+        // View angles, mirrored into every input-history entry so
+        // interp/shooting agree.  Default: AI cmd angles + predicted
+        // delta (hybrid -- the bot AI still owns the base heading).
+        // With _absAngles (experiment): ignore the AI base entirely and
+        // integrate the predicted deltas into a per-slot accumulator
+        // seeded from the cmd angles on first use -- the network owns
+        // the heading (and will drift: it was trained on true deltas,
+        // so closed-loop errors integrate instead of being corrected).
         var viewAngles = Marshal.ReadIntPtr(basePtr, BaseViewAnglesOff);
         if (Plausible(viewAngles))
         {
             var pitch = Math.Clamp(ReadF(viewAngles, QaXOff) + step[0], -89f, 89f);
             var yaw = Wrap180(ReadF(viewAngles, QaYOff) + step[1]);
+            if (_absAngles)
+            {
+                lock (_mapLock)
+                {
+                    if (!_absAngleBySlot.TryGetValue(slot, out var acc))
+                    {
+                        acc = new[] { pitch, yaw };
+                        _absAngleBySlot[slot] = acc;
+                    }
+                    else
+                    {
+                        acc[0] = Math.Clamp(acc[0] + step[0], -89f, 89f);
+                        acc[1] = Wrap180(acc[1] + step[1]);
+                    }
+                    pitch = acc[0];
+                    yaw = acc[1];
+                }
+            }
             WriteQAngle(viewAngles, pitch, yaw);
             WriteHistoryAngles(cmd, pitch, yaw);
             ClearMouseDelta(basePtr);
