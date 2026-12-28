@@ -15,6 +15,7 @@ several full copies of the data (hist[tr], act_rows, two more filtered
 copies) and Colab kernels died with SIGKILL (OOM) before epoch 1.
 """
 import argparse
+import traceback
 import json
 import os
 import sys
@@ -391,11 +392,12 @@ def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
 
 
 @torch.no_grad()
-def evaluate(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
+def _eval_batches(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
+    """Yield (pred, tgt, valid, hist_last) per batch: streamed evaluation
+    with O(batch) memory instead of concatenating the whole split."""
     model.eval()
     device = next(model.parameters()).device
     n = len(ctx)
-    preds, tgts, valids = [], [], []
     for s in range(0, n, batch):
         e = min(s + batch, n)
         c = torch.from_numpy(norm.norm_ctx(ctx[s:e])).to(device)
@@ -403,7 +405,14 @@ def evaluate(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
         y = gather_targets(act, pid[s:e], tick[s:e], horizon)
         v = np.isfinite(y).all(2)
         p = model(c, h)
-        preds.append(p.detach().cpu().numpy())
+        yield p.detach().cpu().numpy(), y, v, hist[s:e, -1, :]
+
+
+def evaluate(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
+    preds, tgts, valids = [], [], []
+    for p, y, v, _hl in _eval_batches(model, ctx, hist, act, pid, tick,
+                                     horizon, norm, batch=batch):
+        preds.append(p)
         tgts.append(y)
         valids.append(v)
     return np.concatenate(preds), np.concatenate(tgts), np.concatenate(valids)
@@ -459,6 +468,85 @@ def metrics(pred, tgt, valid, norm, hist_last, horizon, residual=False):
         (((pb_p == tb) * m).sum()) / (denom * len(BUTTON)))
     return out
 
+
+
+class _MetricsAccumulator:
+    """Streaming twin of metrics(): same global sums, O(batch) memory.
+
+    metrics() materialises several (n, horizon, features) float64
+    temporaries over the whole split; on a 269k-sample test split that
+    peak (plus the concatenated preds/tgts) is the largest memory spike
+    of the whole run -- large enough to get the process SIGKILLed right
+    after training, before anything was saved. Accumulating the same
+    reductions chunk by chunk keeps peak memory at one batch.
+    """
+
+    def __init__(self, norm, horizon, residual=False):
+        self.norm = norm
+        self.horizon = horizon
+        self.residual = residual
+        self.denom = 0.0
+        self.denom_step = np.zeros(horizon)
+        self.mae_dim = np.zeros(len(NUMERIC))
+        self.mae_tot = 0.0
+        self.mae_step = np.zeros(horizon)
+        self.acc = np.zeros(len(BUTTON))
+        self.tp = np.zeros(len(BUTTON))
+        self.fp = np.zeros(len(BUTTON))
+        self.fn = np.zeros(len(BUTTON))
+        self.pmae_tot = 0.0
+        self.pmae_dim = np.zeros(len(NUMERIC))
+        self.pacc = 0.0
+
+    def add(self, pred, tgt, valid, hist_last):
+        norm = self.norm
+        pred = np.where(np.isfinite(pred), pred, 0.0)
+        tgt = np.where(np.isfinite(tgt), tgt, 0.0)
+        m = valid[..., None].astype("float64")
+        self.denom += float(m.sum())
+        self.denom_step += m.sum((0, 2))
+        pn = pred[..., NUMERIC] * norm.act_std[NUMERIC] + norm.act_mean[NUMERIC]
+        if self.residual:
+            pn = pn + hist_last[:, None, NUMERIC]
+        mae = np.abs(pn - tgt[..., NUMERIC])
+        mam = mae * m
+        self.mae_dim += mam.sum((0, 1))
+        self.mae_tot += float(mam.sum())
+        self.mae_step += mam.sum((0, 2))
+        pb = pred[..., BUTTON] > 0.0
+        tb = tgt[..., BUTTON] > 0.5
+        self.acc += ((pb == tb) * m).sum((0, 1))
+        self.tp += ((pb & tb) * m).sum((0, 1))
+        self.fp += ((pb & ~tb) * m).sum((0, 1))
+        self.fn += ((~pb & tb) * m).sum((0, 1))
+        pmae = np.abs(hist_last[:, None, NUMERIC] - tgt[..., NUMERIC])
+        self.pmae_tot += float((pmae * m).sum())
+        self.pmae_dim += (pmae * m[..., 0][..., None]).sum((0, 1))
+        pb_p = hist_last[:, None, BUTTON] > 0.5
+        self.pacc += float(((pb_p == tb) * m).sum())
+
+    def finish(self):
+        denom = self.denom
+        out = {}
+        for i, name in enumerate(NUMERIC_ACTIONS):
+            out[f"mae_{name}"] = float(self.mae_dim[i] / denom)
+        out["mae_num"] = float(self.mae_tot / (denom * len(NUMERIC)))
+        out["mae_by_step"] = [float(x) for x in
+                              self.mae_step / (self.denom_step * len(NUMERIC) + 1e-9)]
+        acc = self.acc / denom
+        for i, name in enumerate(BUTTONS):
+            out[f"acc_{name}"] = float(acc[i])
+        out["acc_btn"] = float(acc.mean())
+        f1 = 2 * self.tp / (2 * self.tp + self.fp + self.fn + 1e-9)
+        for i, name in enumerate(BUTTONS):
+            out[f"f1_{name}"] = float(f1[i])
+        out["f1_btn"] = float(f1.mean())
+        out["persist_mae_num"] = float(self.pmae_tot / (denom * len(NUMERIC)))
+        out["persist_mae_by_dim"] = {
+            name: float(self.pmae_dim[i] / denom)
+            for i, name in enumerate(NUMERIC_ACTIONS)}
+        out["persist_acc_btn"] = float(self.pacc / (denom * len(BUTTON)))
+        return out
 
 def train(cfg, data, out_dir, verbose=True):
     os.makedirs(out_dir, exist_ok=True)
@@ -623,30 +711,59 @@ def train(cfg, data, out_dir, verbose=True):
             print(msg, flush=True)
         log.append({"epoch": ep + 1, "loss": tot / max(nb, 1)})
 
-    if verbose:
-        print("[train] evaluating test split...", flush=True)
-    pred, tgt, valid = evaluate(model, ctx[te], hist[te], act, pid[te],
-                                tick[te], horizon, norm,
-                                batch=cfg.get("eval_batch", 2048))
-    met = metrics(pred, tgt, valid, norm, hist_last_all[te], horizon, residual)
-    del pred, tgt, valid
-    if verbose:
-        print("[train] evaluating val split...", flush=True)
-    predv, tgtv, validv = evaluate(model, ctx[va], hist[va], act, pid[va],
-                                   tick[va], horizon, norm)
-    metv = metrics(predv, tgtv, validv, norm, hist_last_all[va], horizon,
-                   residual)
     res = {"config": cfg, "n_train": int(len(tr)), "n_val": int(len(va)),
-           "n_test": int(len(te)), "test": met, "val": metv,
+           "n_test": int(len(te)), "test": None, "val": None,
            "train_log": log, "seconds": time.time() - t0,
            "params": int(sum(p.numel() for p in model.parameters()))}
-    with open(os.path.join(out_dir, "results.json"), "w") as fh:
-        json.dump(res, fh, indent=2)
+
+    def _write_results():
+        with open(os.path.join(out_dir, "results.json"), "w") as fh:
+            json.dump(res, fh, indent=2)
+
+    # Checkpoint BEFORE evaluation. The eval stage used to be where the
+    # process died silently (OOM at the metrics peak / runtime dropped),
+    # taking the trained model with it because saving happened last.
+    # Now model.pt + a provisional results.json hit disk first (results
+    # are rewritten after each split), so a death during eval keeps the
+    # weights; test=None in results.json marks "trained, not evaluated".
+    _write_results()
     if cfg.get("save_model"):
         torch.save({"state_dict": model.state_dict(), "config": cfg,
                     "norm": norm.to_dict()}, os.path.join(out_dir, "model.pt"))
+    if verbose:
+        print("[train] checkpoint saved (model.pt + provisional results.json); "
+              "evaluating splits (streamed)...", flush=True)
+    _eb = cfg.get("eval_batch", 2048)
+    for _tag, _idx in (("test", te), ("val", va)):
+        try:
+            _acc = _MetricsAccumulator(norm, horizon, residual)
+            _done = 0
+            _t_ev = _last_log = time.time()
+            for _pred, _tgt, _valid, _hl in _eval_batches(
+                    model, ctx[_idx], hist[_idx], act, pid[_idx], tick[_idx],
+                    horizon, norm, batch=_eb):
+                _acc.add(_pred, _tgt, _valid, _hl)
+                _done += len(_pred)
+                if verbose and time.time() - _last_log > 10:
+                    print(f"[train] eval {_tag}: {_done}/{len(_idx)} samples "
+                          f"({time.time() - _t_ev:.0f}s, {_mem_suffix(device)})",
+                          flush=True)
+                    _last_log = time.time()
+            res[_tag] = _acc.finish()
+            if verbose:
+                print(f"[train] eval {_tag} done: "
+                      f"mae_num={res[_tag]['mae_num']:.4f} "
+                      f"acc_btn={res[_tag]['acc_btn']:.4f} "
+                      f"({time.time() - _t_ev:.0f}s)", flush=True)
+        except Exception:
+            traceback.print_exc()
+            res[_tag + "_error"] = traceback.format_exc()
+            print(f"[train] WARNING: {_tag} evaluation failed "
+                  f"(checkpoint already saved): "
+                  f"{res[_tag + '_error'].splitlines()[-1]}", flush=True)
+        res["seconds"] = time.time() - t0
+        _write_results()
     return res
-
 
 def main():
     ap = argparse.ArgumentParser()
