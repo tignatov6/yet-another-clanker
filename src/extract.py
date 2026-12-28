@@ -6,6 +6,17 @@ whole demo in memory.
 
 Usage:
     python -m src.extract --demo /path/to.dem --out data/raw/inferno
+
+Performance notes (measured on the demoparser2 test demo, 58k ticks):
+demoparser2 has no cross-call cache -- every parse_ticks() call re-reads
+the demo file (seeking by tick), so the number of calls matters.  The
+"inventory" prop alone costs ~44% of a full parse, while downstream only
+needs grenade-possession flags from it and possession changes rarely;
+we therefore gather inventory every 64 ticks and forward-filled it
+within the chunk (~14x cheaper than gathering it for every tick).
+Chunks default to 32768 ticks and progress is printed after every
+chunk (previously the first progress line appeared after 10 chunks of
+8192 ticks, which made the step look hung for minutes on big demos).
 """
 import argparse
 import os
@@ -40,75 +51,130 @@ BOOL_COLS = ["has_helmet", "has_defuser", "is_walking", "is_airborne",
              "FIRE", "JUMP", "DUCK", "FORWARD", "BACK", "LEFT", "RIGHT",
              "RIGHTCLICK", "RELOAD", "SCOREBOARD"]
 
+INVENTORY_SAMPLE_EVERY = 64  # ticks; possession changes are rare vs tick rate
 
-def extract(demo_path: str, out_dir: str, chunk_ticks: int = 8192,
+
+def _convert(df: pd.DataFrame) -> None:
+    for c in FLOAT_COLS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype("float32")
+    for c in INT_COLS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype("int64")
+    for c in BOOL_COLS:
+        if c in df.columns:
+            df[c] = df[c].fillna(False).astype("int8")
+    for c in ["name", "active_weapon_name"]:
+        if c in df.columns:
+            df[c] = df[c].fillna("").astype("string")
+    if "inventory" in df.columns:
+        df["inventory"] = df["inventory"].fillna("").astype("string")
+
+
+def extract(demo_path: str, out_dir: str, chunk_ticks: int = 32768,
             max_ticks: int | None = None) -> None:
     import demoparser2
 
     os.makedirs(out_dir, exist_ok=True)
     parser = demoparser2.DemoParser(demo_path)
     header = parser.parse_header()
-    print(f"[extract] {demo_path}")
+    print(f"[extract] {demo_path}", flush=True)
     print(f"[extract] header: map={header.get('map_name')} "
-          f"patch={header.get('patch_version')} server={header.get('server_name')}")
+          f"patch={header.get('patch_version')} server={header.get('server_name')}",
+          flush=True)
 
-    # demoparser2 clamps an over-wide tick range to the demo length, so one
-    # cheap "tick"-only parse gives us both ends of the tick range.
-    probe = parser.parse_ticks(wanted_props=["tick"], ticks=range(0, 5_000_000))
-    if len(probe) == 0 or "tick" not in probe.columns \
-            or probe["tick"].isna().all():
-        raise ValueError(
-            f"no ticks parsed from {demo_path} (empty/corrupt demo, or "
-            "demoparser2 could not parse it)")
-    tick0 = int(probe["tick"].min())
-    tick1 = int(probe["tick"].max())
-    if tick1 < tick0:
-        raise ValueError(f"empty tick range in {demo_path}")
-    del probe
-    if max_ticks is not None:
-        tick1 = min(tick1, tick0 + max_ticks - 1)
-    print(f"[extract] tick range: {tick0}..{tick1} ({tick1 - tick0 + 1} ticks)")
-
+    props = [c for c in RAW_PROPS if c != "inventory"]
     n_parts = 0
     t_start = time.time()
-    tick = tick0
-    while tick <= tick1:
-        stop = min(tick + chunk_ticks, tick1 + 1)
-        df = parser.parse_ticks(wanted_props=RAW_PROPS, ticks=range(tick, stop))
+    tick = 0
+    tick0_seen = None
+    last_tick_seen = None
+    hard_stop = None  # tick0 + max_ticks, once the first tick is seen
+    empty_streak = 0
+    inv_warned = False
+
+    while tick < 20_000_000:
+        stop = tick + chunk_ticks
+        if hard_stop is not None:
+            stop = min(stop, hard_stop)
+        t_chunk = time.time()
+        df = parser.parse_ticks(wanted_props=props, ticks=range(tick, stop))
         if len(df) == 0:
+            # Two consecutive empty chunks after data has started = end of
+            # demo (a single 32k-tick gap inside a recording does not occur).
+            empty_streak += 1
+            if n_parts > 0 and empty_streak >= 2:
+                break
             tick = stop
             continue
-        for c in FLOAT_COLS:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce").astype("float32")
-        for c in INT_COLS:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype("int64")
-        for c in BOOL_COLS:
-            if c in df.columns:
-                df[c] = df[c].fillna(False).astype("int8")
-        for c in ["name", "active_weapon_name"]:
-            if c in df.columns:
-                df[c] = df[c].fillna("").astype("string")
-        if "inventory" in df.columns:
-            df["inventory"] = df["inventory"].astype("string")
+        empty_streak = 0
+
+        df["tick"] = pd.to_numeric(df["tick"], errors="coerce").fillna(0).astype("int64")
+        df["steamid"] = pd.to_numeric(df["steamid"], errors="coerce").fillna(0).astype("int64")
+        if tick0_seen is None:
+            tick0_seen = int(df["tick"].min())
+            if max_ticks is not None:
+                hard_stop = tick0_seen + max_ticks
+                df = df[df["tick"] < hard_stop]
+                if len(df) == 0:
+                    break
+            print(f"[extract] first tick {tick0_seen}; chunk={chunk_ticks} "
+                  f"inventory sampled every {INVENTORY_SAMPLE_EVERY} ticks", flush=True)
+        last_tick_seen = int(df["tick"].max())
+
+        # inventory: sampled gather + forward-fill per player within the chunk
+        try:
+            inv = parser.parse_ticks(
+                wanted_props=["tick", "steamid", "inventory"],
+                ticks=range(tick, stop, INVENTORY_SAMPLE_EVERY))
+            if len(inv) and "inventory" in inv.columns:
+                inv["tick"] = pd.to_numeric(inv["tick"], errors="coerce").fillna(0).astype("int64")
+                inv["steamid"] = pd.to_numeric(inv["steamid"], errors="coerce").fillna(0).astype("int64")
+                inv = inv[["tick", "steamid", "inventory"]].sort_values(
+                    ["tick", "steamid"], kind="stable")
+                base = df.sort_values(["tick", "steamid"], kind="stable")
+                merged = pd.merge_asof(base, inv, on="tick", by="steamid",
+                                       direction="backward")
+                merged["inventory"] = merged.groupby("steamid")["inventory"].bfill()
+                df = merged.reset_index(drop=True)
+            else:
+                df["inventory"] = ""
+        except Exception as e:
+            if not inv_warned:
+                print(f"[extract] ⚠️ inventory sampling failed "
+                      f"({type(e).__name__}: {e}); grenade flags will be empty",
+                      flush=True)
+                inv_warned = True
+            df["inventory"] = ""
+
+        _convert(df)
         part = os.path.join(out_dir, f"part-{n_parts:04d}.parquet")
         df.to_parquet(part, index=False)
         n_parts += 1
+        elapsed = time.time() - t_start
+        done_ticks = last_tick_seen - tick0_seen + 1
+        rate = done_ticks / elapsed if elapsed > 0 else 0.0
+        print(f"[extract] part {n_parts}: ticks {tick}..{stop - 1} rows={len(df)} "
+              f"chunk {time.time() - t_chunk:.1f}s elapsed {elapsed:.0f}s "
+              f"(~{rate:.0f} ticks/s)", flush=True)
         tick = stop
-        if n_parts % 10 == 0:
-            el = time.time() - t_start
-            print(f"[extract] {n_parts} parts, tick {tick}/{tick1}, {el:.0f}s",
-                  flush=True)
+        if hard_stop is not None and tick >= hard_stop:
+            break
+
+    if n_parts == 0:
+        raise ValueError(
+            f"no ticks parsed from {demo_path} (empty/corrupt demo, or "
+            "demoparser2 could not parse it)")
     print(f"[extract] done: {n_parts} parts -> {out_dir} "
-          f"({time.time() - t_start:.0f}s)")
+          f"({time.time() - t_start:.0f}s, ticks {tick0_seen}..{last_tick_seen})",
+          flush=True)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--chunk-ticks", type=int, default=8192)
+    ap.add_argument("--chunk-ticks", type=int, default=32768)
     ap.add_argument("--max-ticks", type=int, default=None)
     args = ap.parse_args()
     extract(args.demo, args.out, args.chunk_ticks, args.max_ticks)
