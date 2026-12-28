@@ -17,6 +17,8 @@ within the chunk (~14x cheaper than gathering it for every tick).
 Chunks default to 32768 ticks and progress is printed after every
 chunk (previously the first progress line appeared after 10 chunks of
 8192 ticks, which made the step look hung for minutes on big demos).
+End of demo is confirmed with a tick-only probe of the next chunk
+range (a full parse past EOF costs ~0.7s vs ~0.3s tick-only).
 """
 import argparse
 import os
@@ -100,14 +102,24 @@ def extract(demo_path: str, out_dir: str, chunk_ticks: int = 32768,
         t_chunk = time.time()
         df = parser.parse_ticks(wanted_props=props, ticks=range(tick, stop))
         if len(df) == 0:
-            # Two consecutive empty chunks after data has started = end of
-            # demo (a single 32k-tick gap inside a recording does not occur).
-            empty_streak += 1
-            if n_parts > 0 and empty_streak >= 2:
-                break
+            if n_parts > 0:
+                # End-of-demo confirmation with a cheap tick-only probe over
+                # the next chunk range: a full parse past EOF costs ~0.7s vs
+                # ~0.3s tick-only (measured on the demoparser2 test demo),
+                # and the probe yields no rows either way, so the written
+                # parts are unchanged. If data resumes after a one-chunk
+                # gap, the loop parses that chunk fully as before. On probe
+                # error, fall back to simply advancing (previous behaviour).
+                try:
+                    probe = parser.parse_ticks(
+                        wanted_props=["tick"],
+                        ticks=range(stop, stop + chunk_ticks))
+                    if len(probe) == 0:
+                        break
+                except Exception:
+                    pass
             tick = stop
             continue
-        empty_streak = 0
 
         df["tick"] = pd.to_numeric(df["tick"], errors="coerce").fillna(0).astype("int64")
         df["steamid"] = pd.to_numeric(df["steamid"], errors="coerce").fillna(0).astype("int64")

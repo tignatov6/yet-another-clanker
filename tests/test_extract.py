@@ -1,9 +1,11 @@
 """src.extract loop behaviour with a fake demoparser2.
 
-Covers: no tick-only probe parse (demoparser2 re-reads the demo on every
-call), chunked parts written in tick order, inventory sampled every 64
-ticks and forward-filled per player (grenade appears after the tick-128
-sample), clean termination at end of demo.
+Covers: no upfront tick-only probe parse (demoparser2 re-reads the demo
+on every call; the only tick-only parse allowed is the cheap
+end-of-demo confirmation after the last data chunk), chunked parts
+written in tick order, inventory sampled every 64 ticks and
+forward-filled per player (grenade appears after the tick-128 sample),
+clean termination at end of demo.
 """
 import sys
 import types
@@ -69,7 +71,7 @@ def test_extract_no_probe_and_inventory_ffill(tmp_path, fake_demoparser2):
     assert has_he(255)
 
 
-def test_extract_no_tick_only_probe(tmp_path, fake_demoparser2):
+def test_extract_tick_only_probe_only_for_eof(tmp_path, fake_demoparser2):
     from src.extract import extract
 
     created = []
@@ -83,4 +85,8 @@ def test_extract_no_tick_only_probe(tmp_path, fake_demoparser2):
     fake_demoparser2.DemoParser = _Tracking
     extract("fake.dem", str(tmp_path / "raw"), chunk_ticks=128)
     assert created, "parser was not constructed"
-    assert all(calls != ["tick"] for calls in created[0].calls), created[0].calls
+    calls = created[0].calls
+    tick_only = [i for i, c in enumerate(calls) if c == ["tick"]]
+    # exactly one tick-only parse: the end-of-demo confirmation, issued
+    # last (after the first empty chunk [256, 384) past the 256-tick demo)
+    assert tick_only == [len(calls) - 1], calls

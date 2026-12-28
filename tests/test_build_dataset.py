@@ -133,6 +133,8 @@ def test_build_end_to_end(tmp_path):
     assert (ctx[pid == alice][:, 26] == 1).all()
     # enemy dist (col 31+3) populated for alice (two enemies exist)
     assert (ctx[pid == alice][:, 34] > 0).all()
+    # everyone holds an AK-47: wpn_rifle one-hot (col 18+1) set everywhere
+    assert (ctx[:, 19] == 1).all()
 
     # legacy layout: grenade flags shifted to cols 23..27 (has_he at 23)
     bd.build(str(tmp_path), str(tmp_path / "ds_leg"), layout="legacy")

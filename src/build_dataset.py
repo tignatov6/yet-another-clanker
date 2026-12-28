@@ -87,14 +87,21 @@ def _player_keys(df) -> list:
 
 
 def _pid_array(df, players: dict) -> np.ndarray:
-    """Vectorized row -> player-index lookup (humans by steamid via unique
-    lookup, bots (steamid 0) by name). Bit-identical to mapping
-    _player_keys(df) through `players`, without a Python loop over rows."""
+    """Vectorized row -> player-index lookup (humans by steamid via
+    searchsorted over the sorted human keys, bots (steamid 0) by name).
+    Bit-identical to mapping _player_keys(df) through `players`,
+    without a Python loop over rows or a full sort of the column."""
     sid = df["steamid"].to_numpy()
-    uniq_sid, inv_sid = np.unique(sid, return_inverse=True)
-    lut = np.array([players.get(int(v), -1) if int(v) != 0 else -1
-                    for v in uniq_sid], dtype=np.int64)
-    pid = lut[inv_sid]
+    human_keys = sorted(k for k in players if not isinstance(k, tuple))
+    if human_keys:
+        human_sids = np.array([int(k) for k in human_keys], dtype=np.int64)
+        lut = np.array([players[k] for k in human_keys], dtype=np.int64)
+        pos = np.searchsorted(human_sids, sid)
+        pos_clip = np.minimum(pos, len(human_sids) - 1)
+        hit = (pos < len(human_sids)) & (human_sids[pos_clip] == sid)
+        pid = np.where(hit, lut[pos_clip], -1).astype(np.int64)
+    else:
+        pid = np.full(len(df), -1, dtype=np.int64)
     bot_mask = sid == 0
     if bot_mask.any():
         if "name" in df.columns:
@@ -178,9 +185,13 @@ def _inv_flags(series, sel, st, p_s, t_s) -> None:
     for j in range(len(GRENADE_KEYWORDS)):
         st[p_s, t_s, S_HE + j] = flags[:, j].astype("float32")
 
-def _has_col(path: str, col: str) -> bool:
+def _schema_names(path: str) -> list:
     import pyarrow.parquet as pq
-    return col in pq.read_schema(path).names
+    return pq.read_schema(path).names
+
+
+def _has_col(path: str, col: str) -> bool:
+    return col in _schema_names(path)
 
 
 def fill_arrays(raw_dir: str, players: dict, tmax: int,
@@ -480,27 +491,35 @@ def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
     ctx_parts, hist_parts, tick_parts, pid_parts = [], [], [], []
     n_kept = 0
     t_loop = time.time()
-    _B = 512
+    _B = 1024
+    _off = np.arange(1 - hist_len, 1)[None, :]  # hist window offsets
     for start in range(0, len(sample_ticks), _B):
         _si = sample_ticks[start:start + _B]
         s_batch = _state_features_batch(
             st[:, start:start + _B, :].transpose(1, 0, 2), layout)
-        for bi, t in enumerate(_si):
-            si = start + bi
-            ok = (hist_ok[:, t] & np.isfinite(s_batch[bi]).all(axis=1)
-                  & (st[:, si, S_ALIVE] > 0.5))
-            idx = np.where(ok)[0]
-            if len(idx):
-                ctx_parts.append(s_batch[bi][idx])
-                hist_parts.append(act[idx, t - hist_len + 1:t + 1, :])
-                tick_parts.append(np.full(len(idx), t, dtype=np.int32))
-                pid_parts.append(idx.astype(np.int8))
-                n_kept += len(idx)
-            if max_samples and n_kept >= max_samples:
-                break
-            if si % 5000 == 0:
-                print(f"[build] {si}/{len(sample_ticks)} ticks, {n_kept} samples, "
-                      f"{time.time() - t_loop:.0f}s", flush=True)
+        # ok[p, b]: identical acceptance test to the old per-tick loop,
+        # evaluated for the whole batch at once (row order preserved:
+        # tick-major, then pid ascending -- see the nonzero below).
+        ok = (hist_ok[:, _si]
+              & np.isfinite(s_batch).all(axis=2).T
+              & (st[:, start:start + _B, S_ALIVE] > 0.5))
+        if max_samples and n_kept + int(ok.sum()) >= max_samples:
+            # replicate the per-tick cutoff exactly: keep everything up to
+            # and including the first tick that reaches the cap
+            cum = n_kept + np.cumsum(ok.sum(axis=0))
+            cut = int(np.argmax(cum >= max_samples))
+            ok[:, cut + 1:] = False
+        bi_idx, p_idx = np.nonzero(ok.T)
+        if len(bi_idx):
+            _ticks = _si[bi_idx]
+            ctx_parts.append(s_batch[bi_idx, p_idx])
+            hist_parts.append(act[p_idx[:, None], _ticks[:, None] + _off])
+            tick_parts.append(_ticks.astype(np.int32))
+            pid_parts.append(p_idx.astype(np.int8))
+            n_kept += len(bi_idx)
+        if start % 5000 < _B:
+            print(f"[build] {start}/{len(sample_ticks)} ticks, {n_kept} samples, "
+                  f"{time.time() - t_loop:.0f}s", flush=True)
         if max_samples and n_kept >= max_samples:
             break
     if not ctx_parts:
