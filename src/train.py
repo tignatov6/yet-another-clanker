@@ -685,7 +685,18 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     cfg = {k: v for k, v in vars(args).items() if k not in ("data", "out")}
+    # First lines must appear immediately: silence here means the process
+    # has not even started loading (or stale code is running -- the old
+    # train.py printed nothing until the end of epoch 1).
+    print(f"[train] torch {torch.__version__} "
+          f"cuda_available={torch.cuda.is_available()} device={args.device} "
+          f"data_on_gpu={args.data_on_gpu} progress={args.progress}", flush=True)
+    print(f"[train] loading dataset from {args.data} ...", flush=True)
+    _t_load = time.time()
     data = load_dataset(args.data)
+    _shapes = ", ".join(f"{k}{v.shape}" for k, v in data.items())
+    print(f"[train] loaded in {time.time() - _t_load:.0f}s: {_shapes} "
+          f"({_mem_suffix('cpu')})", flush=True)
     res = train(cfg, data, args.out)
     print(json.dumps({"test": res["test"], "params": res["params"],
                       "seconds": res["seconds"]}, indent=2))
