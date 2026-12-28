@@ -338,6 +338,42 @@ def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000,
     return norm, torch.tensor(w, dtype=torch.float32)
 
 
+def _prep_batch_gpu(ctx_g, hist_g, act_g, tick_g, pid_g,
+                    ctx_mean_g, ctx_std_g, act_mean_num_g, act_std_num_g,
+                    idx, horizon, residual, arange_h):
+    """GPU twin of the CPU per-batch prep in train()'s loop.
+
+    Returns (c[keep], h[keep], yt, v[keep]) on the tensors' device, or
+    None when no row has any valid target step. Values are bit-identical
+    to the numpy path: exact indexing plus elementwise IEEE float32
+    arithmetic (subtract/divide are correctly rounded on both sides),
+    same standardisation order, same residual handling.
+    """
+    device = ctx_g.device
+    idx_t = torch.from_numpy(np.ascontiguousarray(idx)).to(device)
+    c = (ctx_g[idx_t] - ctx_mean_g) / ctx_std_g
+    h = hist_g[idx_t].clone()
+    h[..., NUMERIC] = (h[..., NUMERIC] - act_mean_num_g) / act_std_num_g
+    cols = tick_g[idx_t][:, None] + arange_h
+    T = act_g.shape[1]
+    y = act_g[pid_g[idx_t][:, None], cols.clamp(0, T - 1)]
+    y = torch.where(cols.unsqueeze(-1) < T, y, torch.full_like(y, float("nan")))
+    v = torch.isfinite(y).all(2)
+    keep = torch.where(v.any(1))[0]
+    if len(keep) == 0:
+        return None
+    yt = y[keep]
+    if residual:
+        # learn the deviation from the last observed action; the last
+        # action is added back at inference (see metrics)
+        yt = yt.clone()
+        yt[..., NUMERIC] -= hist_g[idx_t[keep], -1][:, None, NUMERIC]
+    yt = yt.clone()
+    yt[..., NUMERIC] = (yt[..., NUMERIC] - act_mean_num_g) / act_std_num_g
+    yt = torch.where(torch.isfinite(yt), yt, torch.zeros_like(yt))
+    return c[keep], h[keep], yt, v[keep]
+
+
 def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
     """pred/tgt [B,H,A]; valid [B,H] bool."""
     m = valid[..., None].float()
@@ -467,6 +503,52 @@ def train(cfg, data, out_dir, verbose=True):
                         heads=cfg.get("heads", 4))
     model.to(device)
     pos_w = pos_w.to(device)
+
+    # Optionally keep the whole dataset resident on the GPU: batch prep
+    # (normalise + target gather) then runs on-device instead of numpy
+    # + a ~0.5MB H2D copy per step. Host copies are retained for
+    # evaluate(), so RAM use is unchanged; VRAM grows by the dataset
+    # size (auto-disabled when it does not fit comfortably).
+    gpu_data = False
+    ctx_g = hist_g = act_g = tick_g = pid_g = None
+    ctx_mean_g = ctx_std_g = act_mean_num_g = act_std_num_g = None
+    arange_h = None
+    if device.type == "cuda" and cfg.get("data_on_gpu", True):
+        need = ctx.nbytes + hist.nbytes + act.nbytes + tick.nbytes + pid.nbytes
+        try:
+            free_b, _total_b = torch.cuda.mem_get_info(device)
+        except Exception:
+            free_b = 0
+        if need < 0.75 * free_b:
+            try:
+                ctx_g = torch.from_numpy(ctx).to(device)
+                hist_g = torch.from_numpy(hist).to(device)
+                act_g = torch.from_numpy(act).to(device)
+                tick_g = torch.from_numpy(tick.astype(np.int64)).to(device)
+                pid_g = torch.from_numpy(pid.astype(np.int64)).to(device)
+                ctx_mean_g = torch.from_numpy(norm.ctx_mean).to(device)
+                ctx_std_g = torch.from_numpy(norm.ctx_std).to(device)
+                act_mean_num_g = torch.from_numpy(
+                    norm.act_mean[NUMERIC]).to(device)
+                act_std_num_g = torch.from_numpy(
+                    norm.act_std[NUMERIC]).to(device)
+                arange_h = torch.arange(1, horizon + 1, device=device)[None, :]
+                gpu_data = True
+            except Exception as e:
+                ctx_g = hist_g = act_g = tick_g = pid_g = None
+                torch.cuda.empty_cache()
+                if verbose:
+                    print(f"[train] data-on-GPU failed ({e}); "
+                          "falling back to CPU batch prep", flush=True)
+        elif verbose:
+            print(f"[train] dataset {need / 1024**3:.2f} GiB does not fit "
+                  f"VRAM comfortably ({free_b / 1024**3:.2f} GiB free); "
+                  "CPU batch prep", flush=True)
+    if verbose:
+        print(f"[train] data placement: {'GPU' if gpu_data else 'CPU RAM'} "
+              f"({(ctx.nbytes + hist.nbytes + act.nbytes) / 1024**3:.2f} GiB "
+              f"tensors, {_mem_suffix(device)})", flush=True)
+
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.get("lr", 2e-3),
                             weight_decay=cfg.get("wd", 1e-4))
     bs = cfg.get("batch_size", 256)
@@ -489,29 +571,42 @@ def train(cfg, data, out_dir, verbose=True):
         bar = _Progress(steps_per_epoch, f"epoch {ep+1}/{epochs}", show_progress)
         for s in range(0, len(perm), bs):
             idx = perm[s:s + bs]
-            c = torch.from_numpy(norm.norm_ctx(ctx[idx]))
-            h = torch.from_numpy(norm.norm_act(hist[idx]))
-            y = gather_targets(act, pid[idx], tick[idx], horizon)
-            v = np.isfinite(y).all(2)
-            keep = np.where(v.any(1))[0]
-            if len(keep) == 0:
-                bar.update(ema)
-                continue
-            y = y[keep]
-            v = v[keep]
-            # numeric targets are standardised, buttons stay 0/1
-            yt = y.copy()
-            if residual:
-                # learn the deviation from the last observed action; the
-                # last action is added back at inference (see metrics)
-                yt[..., NUMERIC] -= hist_last_all[idx][keep][:, None, NUMERIC]
-            yt[..., NUMERIC] = (yt[..., NUMERIC] - norm.act_mean[NUMERIC]) / \
-                norm.act_std[NUMERIC]
-            yt = np.where(np.isfinite(yt), yt, 0.0)
-            pred = model(c[keep].to(device), h[keep].to(device))
-            loss, ln, lb = loss_fn(
-                pred, torch.from_numpy(yt.astype("float32")).to(device),
-                torch.from_numpy(v).to(device), pos_w, w_num, w_btn)
+            if gpu_data:
+                prep = _prep_batch_gpu(
+                    ctx_g, hist_g, act_g, tick_g, pid_g,
+                    ctx_mean_g, ctx_std_g, act_mean_num_g, act_std_num_g,
+                    idx, horizon, residual, arange_h)
+                if prep is None:
+                    bar.update(ema)
+                    continue
+                c_k, h_k, yt_t, v_k = prep
+                pred = model(c_k, h_k)
+                loss, ln, lb = loss_fn(pred, yt_t, v_k, pos_w, w_num, w_btn)
+            else:
+                c = torch.from_numpy(norm.norm_ctx(ctx[idx]))
+                h = torch.from_numpy(norm.norm_act(hist[idx]))
+                y = gather_targets(act, pid[idx], tick[idx], horizon)
+                v = np.isfinite(y).all(2)
+                keep = np.where(v.any(1))[0]
+                if len(keep) == 0:
+                    bar.update(ema)
+                    continue
+                y = y[keep]
+                v = v[keep]
+                # numeric targets are standardised, buttons stay 0/1
+                yt = y.copy()
+                if residual:
+                    # learn the deviation from the last observed action;
+                    # the last action is added back at inference (see metrics)
+                    yt[..., NUMERIC] -= hist_last_all[idx][keep][:, None, NUMERIC]
+                yt[..., NUMERIC] = (yt[..., NUMERIC]
+                                    - norm.act_mean[NUMERIC]) / \
+                    norm.act_std[NUMERIC]
+                yt = np.where(np.isfinite(yt), yt, 0.0)
+                pred = model(c[keep].to(device), h[keep].to(device))
+                loss, ln, lb = loss_fn(
+                    pred, torch.from_numpy(yt.astype("float32")).to(device),
+                    torch.from_numpy(v).to(device), pos_w, w_num, w_btn)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -583,6 +678,9 @@ def main():
     ap.add_argument("--progress", action=argparse.BooleanOptionalAction,
                     default=True, help="tqdm-style per-epoch progress bar "
                     "(stderr; falls back to a simple line printer without tqdm)")
+    ap.add_argument("--data-on-gpu", action=argparse.BooleanOptionalAction,
+                    default=True, help="keep ctx/hist/act resident on GPU "
+                    "when they fit (auto-fallback to CPU batch prep)")
     ap.add_argument("--save-model", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
