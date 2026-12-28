@@ -17,6 +17,7 @@ copies) and Colab kernels died with SIGKILL (OOM) before epoch 1.
 import argparse
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -28,6 +29,93 @@ from .models import build_model
 
 NUMERIC = list(range(4))
 BUTTON = list(range(4, ACTION_DIM))
+
+
+def _rss_mb() -> float:
+    """Current RSS of this process in MB (VmRSS on Linux, else peak RSS)."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+
+
+def _gpu_mem_mb(device):
+    """(allocated, reserved) CUDA MB for device, or None when not CUDA."""
+    try:
+        if torch.device(device).type == "cuda" and torch.cuda.is_available():
+            return (torch.cuda.memory_allocated(device) / 1e6,
+                    torch.cuda.memory_reserved(device) / 1e6)
+    except Exception:
+        pass
+    return None
+
+
+def _mem_suffix(device) -> str:
+    s = f"RSS {_rss_mb():.0f}MB"
+    g = _gpu_mem_mb(device)
+    if g is not None:
+        s += f", GPU alloc {g[0]:.0f}MB/res {g[1]:.0f}MB"
+    return s
+
+
+class _Progress:
+    """tqdm bar when available, else a throttled \r line printer.
+
+    Writes to stderr so stdout stays parseable; update() is a no-op when
+    disabled. The model is tiny, so VRAM stays low (~0.2GB is just the
+    CUDA context) -- the bar + GPU alloc in the epoch log are the way to
+    tell training is actually running on the GPU."""
+
+    def __init__(self, total, desc, enabled):
+        self.total = max(int(total), 1)
+        self.desc = desc
+        self.n = 0
+        self.enabled = bool(enabled)
+        self._bar = None
+        self._t0 = time.time()
+        self._last = 0.0
+        self._postfix = {}
+        if self.enabled:
+            try:
+                from tqdm import tqdm
+                self._bar = tqdm(total=self.total, desc=desc, unit="batch",
+                                 dynamic_ncols=True, leave=False)
+            except Exception:
+                self._bar = None
+
+    def update(self, loss=None):
+        if not self.enabled:
+            return
+        self.n += 1
+        if loss is not None:
+            self._postfix = {"loss": f"{loss:.4f}"}
+        if self._bar is not None:
+            self._bar.update(1)
+            if self._postfix:
+                self._bar.set_postfix(self._postfix, refresh=False)
+            return
+        now = time.time()
+        if now - self._last >= 1.0 or self.n >= self.total:
+            self._last = now
+            frac = self.n / self.total
+            filled = int(frac * 24)
+            bar_str = "\u2588" * filled + "\u00b7" * (24 - filled)
+            eta = (now - self._t0) * (self.total - self.n) / max(self.n, 1)
+            pf = " ".join(f"{k}={v}" for k, v in self._postfix.items())
+            print(f"\r{self.desc}: {self.n}/{self.total} |{bar_str}| "
+                  f"{frac:.0%} elapsed {now-self._t0:.0f}s eta {eta:.0f}s {pf}",
+                  end="", file=sys.stderr, flush=True)
+
+    def close(self):
+        if self._bar is not None:
+            self._bar.close()
+        elif self.enabled:
+            print(file=sys.stderr, flush=True)
 
 
 def load_dataset(path):
@@ -180,7 +268,8 @@ def train_action_rows(hist, act, pid, tick, horizon, idx=None, chunk=50_000):
     return out
 
 
-def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000):
+def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000,
+                 verbose=False):
     """Normalizer + button pos_weight from the train split, streamed.
 
     Accumulates count/sum/sumsq over exactly the finite hist+target rows
@@ -208,14 +297,27 @@ def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000):
         ss += (r64 * r64).sum(0)
         btn += r64[:, BUTTON].sum(0)
 
+    _t0 = time.time()
+    _last = [0.0]
+
+    def _prog(phase, done):
+        now = time.time()
+        if verbose and now - _last[0] >= 5.0:
+            _last[0] = now
+            print(f"[train] stats {phase}: {done}/{len(tr)} samples, "
+                  f"{count} finite rows, {_rss_mb():.0f}MB RSS, {now - _t0:.0f}s",
+                  flush=True)
+
     for s0 in range(0, len(tr), chunk):
         ii = tr[s0:min(s0 + chunk, len(tr))]
         h = hist[ii].reshape(-1, A)
         acc(h[np.isfinite(h).all(axis=1)])
+        _prog("hist rows", min(s0 + chunk, len(tr)))
     for s0 in range(0, len(tr), chunk):
         ii = tr[s0:min(s0 + chunk, len(tr))]
         y = gather_targets(act, pid[ii], tick[ii], horizon).reshape(-1, A)
         acc(y[np.isfinite(y).all(axis=1)])
+        _prog("target rows", min(s0 + chunk, len(tr)))
     if count == 0:
         raise ValueError("_train_stats: no finite action rows")
 
@@ -230,6 +332,9 @@ def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000):
     del ctx_tr
     p = np.clip(btn / count, 1e-4, 1 - 1e-4)
     w = np.clip((1 - p) / p, 1.0, 5.0)
+    if verbose:
+        print(f"[train] stats done: {count} finite rows, "
+              f"{_rss_mb():.0f}MB RSS, {time.time() - _t0:.0f}s", flush=True)
     return norm, torch.tensor(w, dtype=torch.float32)
 
 
@@ -341,10 +446,19 @@ def train(cfg, data, out_dir, verbose=True):
         print(f"device={device} (torch {torch.__version__}, "
               f"cuda_available={torch.cuda.is_available()}) "
               f"train={len(tr)} val={len(va)} test={len(te)}", flush=True)
+    if verbose:
+        _gb = sum(a.nbytes for a in (ctx, hist, tick, pid, act)) / 1024 ** 3
+        print(f"[train] data ctx{ctx.shape} hist{hist.shape} act{act.shape} "
+              f"ticks={act.shape[1]} samples={len(ctx)} ({_gb:.2f} GiB in RAM)",
+              flush=True)
+        print("[train] computing train statistics (streamed)...", flush=True)
     # statistics from the train split only (hist rows + train targets);
     # the historical code used the full act matrix incl. val/test futures.
     # Streamed: no act-rows matrix is materialised (see _train_stats).
-    norm, pos_w = _train_stats(ctx, hist, act, pid, tick, tr, horizon)
+    norm, pos_w = _train_stats(ctx, hist, act, pid, tick, tr, horizon,
+                               verbose=verbose)
+    if verbose:
+        print(f"[train] statistics ready, {_mem_suffix(device)}", flush=True)
 
     model = build_model(cfg["arch"], horizon, hist_len,
                         hidden=cfg.get("hidden", 128),
@@ -360,6 +474,8 @@ def train(cfg, data, out_dir, verbose=True):
     w_num, w_btn = cfg.get("w_num", 1.0), cfg.get("w_btn", 1.0)
     residual = bool(cfg.get("residual_num", False))
 
+    show_progress = verbose and bool(cfg.get("progress", True))
+    steps_per_epoch = max(1, (len(tr) + bs - 1) // bs)
     hist_last_all = hist[:, -1, :]
     t0 = time.time()
     log = []
@@ -369,6 +485,8 @@ def train(cfg, data, out_dir, verbose=True):
         rng.shuffle(perm)
         tot = 0.0
         nb = 0
+        ema = None
+        bar = _Progress(steps_per_epoch, f"epoch {ep+1}/{epochs}", show_progress)
         for s in range(0, len(perm), bs):
             idx = perm[s:s + bs]
             c = torch.from_numpy(norm.norm_ctx(ctx[idx]))
@@ -377,6 +495,7 @@ def train(cfg, data, out_dir, verbose=True):
             v = np.isfinite(y).all(2)
             keep = np.where(v.any(1))[0]
             if len(keep) == 0:
+                bar.update(ema)
                 continue
             y = y[keep]
             v = v[keep]
@@ -397,18 +516,27 @@ def train(cfg, data, out_dir, verbose=True):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            tot += float(loss)
+            _loss = float(loss.detach())
+            tot += _loss
             nb += 1
-        msg = f"epoch {ep+1}/{epochs} loss={tot/max(nb,1):.4f} ({time.time()-t0:.0f}s)"
+            ema = _loss if ema is None else 0.98 * ema + 0.02 * _loss
+            bar.update(ema)
+        bar.close()
+        msg = (f"epoch {ep+1}/{epochs} loss={tot/max(nb,1):.4f} "
+               f"({time.time()-t0:.0f}s, {_mem_suffix(device)})")
         if verbose:
             print(msg, flush=True)
         log.append({"epoch": ep + 1, "loss": tot / max(nb, 1)})
 
+    if verbose:
+        print("[train] evaluating test split...", flush=True)
     pred, tgt, valid = evaluate(model, ctx[te], hist[te], act, pid[te],
                                 tick[te], horizon, norm,
                                 batch=cfg.get("eval_batch", 2048))
     met = metrics(pred, tgt, valid, norm, hist_last_all[te], horizon, residual)
     del pred, tgt, valid
+    if verbose:
+        print("[train] evaluating val split...", flush=True)
     predv, tgtv, validv = evaluate(model, ctx[va], hist[va], act, pid[va],
                                    tick[va], horizon, norm)
     metv = metrics(predv, tgtv, validv, norm, hist_last_all[va], horizon,
@@ -452,6 +580,9 @@ def main():
                          "is implicitly 'legacy')")
     ap.add_argument("--device", default="auto",
                     help="auto (cuda if available else cpu), cpu, or cuda[:N]")
+    ap.add_argument("--progress", action=argparse.BooleanOptionalAction,
+                    default=True, help="tqdm-style per-epoch progress bar "
+                    "(stderr; falls back to a simple line printer without tqdm)")
     ap.add_argument("--save-model", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()

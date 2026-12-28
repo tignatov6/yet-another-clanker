@@ -5,3 +5,4 @@ pandas>=2.0
 pyarrow>=14
 torch>=2.0
 demoparser2
+tqdm>=4.66

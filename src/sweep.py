@@ -34,6 +34,7 @@ def run_stage(cfgs, base, data_path, out_root, summary_path, verbose=True):
         cfg = dict(base)
         cfg.update({k: v for k, v in c.items() if k != "tag"})
         cfg["threads"] = 2
+        cfg.setdefault("progress", False)
         out_dir = os.path.join(out_root, tag)
         t0 = time.time()
         print(f"[sweep] === {tag}: {cfg}", flush=True)
