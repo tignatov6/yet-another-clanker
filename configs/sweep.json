@@ -1,0 +1,60 @@
+{
+  "comment": "Grid searched on data/ds_inferno (311k samples, 10 pro players, de_inferno, 64 tick/s). Stages run in order; stage 4 is the final full-data run.",
+  "base": {
+    "data": "data/ds_inferno",
+    "epochs": 12,
+    "batch_size": 256,
+    "lr": 0.002,
+    "wd": 0.0001,
+    "dropout": 0.1,
+    "max_train_samples": 120000,
+    "max_eval_samples": 15000,
+    "split": "random",
+    "seed": 0,
+    "w_num": 1.0,
+    "w_btn": 1.0
+  },
+  "stages": {
+    "1_arch": [
+      {"tag": "mlp_h20",     "arch": "mlp",        "horizon": 20, "hidden": 128, "layers": 2},
+      {"tag": "gru_h20",     "arch": "gru",        "horizon": 20, "hidden": 128, "layers": 1},
+      {"tag": "lstm_h20",    "arch": "lstm",       "horizon": 20, "hidden": 128, "layers": 1},
+      {"tag": "tcn_h20",     "arch": "tcn",        "horizon": 20, "hidden": 64,  "layers": 3},
+      {"tag": "trans_h20",   "arch": "transformer", "horizon": 20, "hidden": 64, "layers": 2, "heads": 4}
+    ],
+    "2_horizon": [
+      {"tag": "gru_h10",  "arch": "gru", "horizon": 10, "hidden": 128, "layers": 1},
+      {"tag": "gru_h15",  "arch": "gru", "horizon": 15, "hidden": 128, "layers": 1},
+      {"tag": "gru_h30",  "arch": "gru", "horizon": 30, "hidden": 128, "layers": 1},
+      {"tag": "tcn_h10",  "arch": "tcn", "horizon": 10, "hidden": 64,  "layers": 3},
+      {"tag": "tcn_h15",  "arch": "tcn", "horizon": 15, "hidden": 64,  "layers": 3},
+      {"tag": "tcn_h30",  "arch": "tcn", "horizon": 30, "hidden": 64,  "layers": 3}
+    ],
+    "3_capacity": [
+      {"tag": "gru_h20_64",   "arch": "gru", "horizon": 20, "hidden": 64,  "layers": 1},
+      {"tag": "gru_h20_256",  "arch": "gru", "horizon": 20, "hidden": 256, "layers": 1},
+      {"tag": "gru_h20_l2",   "arch": "gru", "horizon": 20, "hidden": 128, "layers": 2},
+      {"tag": "gru_h20_d0",   "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "dropout": 0.0},
+      {"tag": "gru_h20_d20",  "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "dropout": 0.2},
+      {"tag": "gru_h20_lr3",  "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "lr": 0.003},
+      {"tag": "gru_h20_lr1",  "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "lr": 0.001},
+      {"tag": "gru_h20_wb03", "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "w_btn": 0.3},
+      {"tag": "gru_h20_wb3",  "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "w_btn": 3.0}
+    ],
+    "5_residual": [
+      {"tag": "gru_h20_res",     "arch": "gru", "horizon": 20, "hidden": 128, "layers": 1, "residual_num": true},
+      {"tag": "gru_h20_res_256", "arch": "gru", "horizon": 20, "hidden": 256, "layers": 1, "residual_num": true},
+      {"tag": "gru_h20_res_l2",  "arch": "gru", "horizon": 20, "hidden": 128, "layers": 2, "residual_num": true},
+      {"tag": "gru_h10_res",     "arch": "gru", "horizon": 10, "hidden": 128, "layers": 1, "residual_num": true},
+      {"tag": "gru_h30_res",     "arch": "gru", "horizon": 30, "hidden": 128, "layers": 1, "residual_num": true},
+      {"tag": "mlp_h20_res",     "arch": "mlp", "horizon": 20, "hidden": 128, "layers": 2, "residual_num": true},
+      {"tag": "tcn_h20_res",     "arch": "tcn", "horizon": 20, "hidden": 64,  "layers": 3, "residual_num": true},
+      {"tag": "trans_h20_res",   "arch": "transformer", "horizon": 20, "hidden": 64, "layers": 2, "heads": 4, "residual_num": true}
+    ],
+    "4_final": [
+      {"tag": "final_gru_h20_full", "arch": "gru", "horizon": 20, "hidden": 128,
+       "layers": 1, "dropout": 0.2, "epochs": 25, "max_train_samples": null,
+       "max_eval_samples": null, "save_model": true}
+    ]
+  }
+}

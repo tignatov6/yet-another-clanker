@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# large / regenerable artifacts (see README "Reproducing")
+data/
+*.npz
+*.parquet
+
+# checkpoints: only the small final GRU checkpoint (485 KB) is tracked

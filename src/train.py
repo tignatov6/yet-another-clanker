@@ -1,0 +1,314 @@
+"""Train one action-sequence predictor configuration.
+
+Usage:
+    python -m src.train --data data/ds_inferno --arch gru --horizon 20 \
+        --hidden 128 --epochs 10 --out runs/gru_h20
+
+The script writes results.json (metrics + config) and, with --save-model,
+the checkpoint + normalisation statistics.
+"""
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from .common import ACTION_DIM, BUTTONS, NUMERIC_ACTIONS, STATE_DIM
+from .models import build_model
+
+NUMERIC = list(range(4))
+BUTTON = list(range(4, ACTION_DIM))
+
+
+def load_dataset(path):
+    if os.path.isdir(path):
+        path = os.path.join(path, "dataset.npz")
+    d = np.load(path)
+    return {k: d[k] for k in d.files}
+
+
+def make_splits(tick, pid, mode="random", seed=0, frac=(0.8, 0.1, 0.1)):
+    rng = np.random.default_rng(seed)
+    n = len(tick)
+    idx = np.arange(n)
+    if mode == "random":
+        rng.shuffle(idx)
+        n_tr = int(frac[0] * n)
+        n_va = int(frac[1] * n)
+        return idx[:n_tr], idx[n_tr:n_tr + n_va], idx[n_tr + n_va:]
+    if mode == "time":
+        t = tick
+        lo, hi = np.quantile(t, [frac[0], frac[0] + frac[1]])
+        tr = idx[t < lo]
+        va = idx[(t >= lo) & (t < hi)]
+        te = idx[t >= hi]
+        return tr, va, te
+    raise ValueError(mode)
+
+
+class Normalizer:
+    def __init__(self, ctx, act):
+        self.ctx_mean = ctx.mean(0)
+        self.ctx_std = ctx.std(0) + 1e-6
+        a = act[np.isfinite(act).all(axis=2)]
+        self.act_mean = np.nanmean(a, axis=0)
+        self.act_std = np.nanstd(a, axis=0) + 1e-6
+
+    def norm_ctx(self, x):
+        return (x - self.ctx_mean) / self.ctx_std
+
+    def norm_act(self, x):
+        """Standardise the 4 numeric dims in place-safe copy; buttons stay 0/1."""
+        y = x.copy()
+        y[..., NUMERIC] = ((y[..., NUMERIC] - self.act_mean[NUMERIC])
+                           / self.act_std[NUMERIC])
+        return y
+
+    def to_dict(self):
+        return {"ctx_mean": self.ctx_mean.tolist(),
+                "ctx_std": self.ctx_std.tolist(),
+                "act_mean": self.act_mean.tolist(),
+                "act_std": self.act_std.tolist()}
+
+    @staticmethod
+    def from_dict(d):
+        n = Normalizer.__new__(Normalizer)
+        n.ctx_mean = np.array(d["ctx_mean"], dtype=np.float32)
+        n.ctx_std = np.array(d["ctx_std"], dtype=np.float32)
+        n.act_mean = np.array(d["act_mean"], dtype=np.float32)
+        n.act_std = np.array(d["act_std"], dtype=np.float32)
+        return n
+
+
+def gather_targets(act, pid, tick, horizon):
+    """[B, H, A] targets = act[pid, tick+1 .. tick+H]; NaN where invalid."""
+    p = pid.astype(np.int64)
+    t = tick.astype(np.int64)
+    T = act.shape[1]
+    cols = t[:, None] + np.arange(1, horizon + 1)[None, :]
+    in_range = cols < T
+    y = act[p[:, None], np.clip(cols, 0, T - 1), :]
+    y[~in_range] = np.nan
+    return y
+
+
+def buttons_pos_weight(act):
+    a = act[np.isfinite(act).all(axis=2)]
+    p = np.clip(a[:, BUTTON].mean(0), 1e-4, 1 - 1e-4)
+    w = np.clip((1 - p) / p, 1.0, 5.0)
+    return torch.tensor(w, dtype=torch.float32)
+
+
+def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
+    """pred/tgt [B,H,A]; valid [B,H] bool."""
+    m = valid[..., None].float()
+    n_num = len(NUMERIC)
+    n_btn = len(BUTTON)
+    denom_num = m.sum().clamp(min=1.0) * n_num
+    denom_btn = m.sum().clamp(min=1.0) * n_btn
+    num = (((pred[..., NUMERIC] - tgt[..., NUMERIC]) ** 2) * m).sum() / denom_num
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        pred[..., BUTTON], tgt[..., BUTTON], pos_weight=pos_weight,
+        reduction="none")
+    btn = (bce * m).sum() / denom_btn
+    return (w_num * num + w_btn * btn, float(num.detach()),
+            float(btn.detach()))
+
+
+@torch.no_grad()
+def evaluate(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
+    model.eval()
+    n = len(ctx)
+    preds, tgts, valids = [], [], []
+    for s in range(0, n, batch):
+        e = min(s + batch, n)
+        c = torch.from_numpy(norm.norm_ctx(ctx[s:e]))
+        h = torch.from_numpy(norm.norm_act(hist[s:e]))
+        y = gather_targets(act, pid[s:e], tick[s:e], horizon)
+        v = np.isfinite(y).all(2)
+        p = model(c, h)
+        preds.append(p.numpy())
+        tgts.append(y)
+        valids.append(v)
+    return np.concatenate(preds), np.concatenate(tgts), np.concatenate(valids)
+
+
+def metrics(pred, tgt, valid, norm, hist_last, horizon, residual=False):
+    """Metrics in original units + persistence baseline."""
+    pred = np.where(np.isfinite(pred), pred, 0.0)
+    tgt = np.where(np.isfinite(tgt), tgt, 0.0)
+    m = valid[..., None].astype("float64")
+    denom = float(m.sum())
+    out = {}
+    # numeric MAE (original units); targets are raw, preds are standardised
+    pn = pred[..., NUMERIC] * norm.act_std[NUMERIC] + norm.act_mean[NUMERIC]
+    if residual:
+        pn = pn + hist_last[:, None, NUMERIC]
+    tn = tgt[..., NUMERIC]
+    mae = np.abs(pn - tn)
+    per_dim = (mae * m).sum((0, 1)) / denom
+    for i, name in enumerate(NUMERIC_ACTIONS):
+        out[f"mae_{name}"] = float(per_dim[i])
+    out["mae_num"] = float((mae * m).sum() / (denom * len(NUMERIC)))
+    # per-horizon numeric MAE
+    mh = (mae * m).sum((0, 2)) / (m.sum((0, 2)) * len(NUMERIC) + 1e-9)
+    out["mae_by_step"] = [float(x) for x in mh]
+    # buttons
+    pb = (pred[..., BUTTON] > 0.0)
+    tb = tgt[..., BUTTON] > 0.5
+    acc = ((pb == tb) * m).sum((0, 1)) / denom
+    for i, name in enumerate(BUTTONS):
+        out[f"acc_{name}"] = float(acc[i])
+    out["acc_btn"] = float(acc.mean())
+    tp = (pb & tb) * m
+    fp = (pb & ~tb) * m
+    fn = (~pb & tb) * m
+    f1 = (2 * tp.sum((0, 1)) / (2 * tp.sum((0, 1)) + fp.sum((0, 1))
+                               + fn.sum((0, 1)) + 1e-9))
+    for i, name in enumerate(BUTTONS):
+        out[f"f1_{name}"] = float(f1[i])
+    out["f1_btn"] = float(f1.mean())
+    # persistence baseline: repeat the last observed action into the future
+    pers = np.repeat(hist_last[:, None, :], horizon, axis=1)
+    sp = pers[..., NUMERIC]
+    sn = tgt[..., NUMERIC]
+    pmae = np.abs(sp - sn)
+    out["persist_mae_num"] = float((pmae * m).sum() / (denom * len(NUMERIC)))
+    out["persist_mae_by_dim"] = {
+        name: float((np.abs(sp[..., i] - sn[..., i]) * m[..., 0]).sum()
+                    / denom)
+        for i, name in enumerate(NUMERIC_ACTIONS)}
+    pb_p = pers[..., BUTTON] > 0.5
+    out["persist_acc_btn"] = float(
+        (((pb_p == tb) * m).sum()) / (denom * len(BUTTON)))
+    return out
+
+
+def train(cfg, data, out_dir, verbose=True):
+    os.makedirs(out_dir, exist_ok=True)
+    torch.set_num_threads(cfg.get("threads", 2))
+    ctx, hist, tick, pid, act = (data["ctx"], data["hist"], data["tick"],
+                                 data["pid"], data["act"])
+    horizon = cfg["horizon"]
+    hist_len = hist.shape[1]
+    rng = np.random.default_rng(cfg.get("seed", 0))
+    tr, va, te = make_splits(tick, pid, cfg.get("split", "random"),
+                             cfg.get("seed", 0))
+    if cfg.get("max_train_samples"):
+        tr = tr[:cfg["max_train_samples"]]
+    if cfg.get("max_eval_samples"):
+        va = va[:cfg["max_eval_samples"]]
+        te = te[:cfg["max_eval_samples"]]
+    norm = Normalizer(ctx[tr], act)
+    pos_w = buttons_pos_weight(act)
+
+    model = build_model(cfg["arch"], horizon, hist_len,
+                        hidden=cfg.get("hidden", 128),
+                        layers=cfg.get("layers", 1),
+                        dropout=cfg.get("dropout", 0.1),
+                        heads=cfg.get("heads", 4))
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.get("lr", 2e-3),
+                            weight_decay=cfg.get("wd", 1e-4))
+    bs = cfg.get("batch_size", 256)
+    epochs = cfg.get("epochs", 10)
+    w_num, w_btn = cfg.get("w_num", 1.0), cfg.get("w_btn", 1.0)
+    residual = bool(cfg.get("residual_num", False))
+
+    hist_last_all = hist[:, -1, :]
+    t0 = time.time()
+    log = []
+    for ep in range(epochs):
+        model.train()
+        perm = tr.copy()
+        rng.shuffle(perm)
+        tot = 0.0
+        nb = 0
+        for s in range(0, len(perm), bs):
+            idx = perm[s:s + bs]
+            c = torch.from_numpy(norm.norm_ctx(ctx[idx]))
+            h = torch.from_numpy(norm.norm_act(hist[idx]))
+            y = gather_targets(act, pid[idx], tick[idx], horizon)
+            v = np.isfinite(y).all(2)
+            keep = np.where(v.any(1))[0]
+            if len(keep) == 0:
+                continue
+            y = y[keep]
+            v = v[keep]
+            # numeric targets are standardised, buttons stay 0/1
+            yt = y.copy()
+            if residual:
+                # learn the deviation from the last observed action; the
+                # last action is added back at inference (see metrics)
+                yt[..., NUMERIC] -= hist_last_all[idx][keep][:, None, NUMERIC]
+            yt[..., NUMERIC] = (yt[..., NUMERIC] - norm.act_mean[NUMERIC]) / \
+                norm.act_std[NUMERIC]
+            yt = np.where(np.isfinite(yt), yt, 0.0)
+            pred = model(c[keep], h[keep])
+            loss, ln, lb = loss_fn(pred, torch.from_numpy(yt.astype("float32")),
+                                  torch.from_numpy(v), pos_w, w_num, w_btn)
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            tot += float(loss)
+            nb += 1
+        msg = f"epoch {ep+1}/{epochs} loss={tot/max(nb,1):.4f} ({time.time()-t0:.0f}s)"
+        if verbose:
+            print(msg, flush=True)
+        log.append({"epoch": ep + 1, "loss": tot / max(nb, 1)})
+
+    pred, tgt, valid = evaluate(model, ctx[te], hist[te], act, pid[te],
+                                tick[te], horizon, norm,
+                                batch=cfg.get("eval_batch", 2048))
+    met = metrics(pred, tgt, valid, norm, hist_last_all[te], horizon, residual)
+    predv, tgtv, validv = evaluate(model, ctx[va], hist[va], act, pid[va],
+                                   tick[va], horizon, norm)
+    metv = metrics(predv, tgtv, validv, norm, hist_last_all[va], horizon,
+                   residual)
+    res = {"config": cfg, "n_train": int(len(tr)), "n_val": int(len(va)),
+           "n_test": int(len(te)), "test": met, "val": metv,
+           "train_log": log, "seconds": time.time() - t0,
+           "params": int(sum(p.numel() for p in model.parameters()))}
+    with open(os.path.join(out_dir, "results.json"), "w") as fh:
+        json.dump(res, fh, indent=2)
+    if cfg.get("save_model"):
+        torch.save({"state_dict": model.state_dict(), "config": cfg,
+                    "norm": norm.to_dict()}, os.path.join(out_dir, "model.pt"))
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True)
+    ap.add_argument("--arch", default="gru")
+    ap.add_argument("--horizon", type=int, default=20)
+    ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--layers", type=int, default=1)
+    ap.add_argument("--heads", type=int, default=4)
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--batch-size", type=int, default=256)
+    ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--split", default="random")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-train-samples", type=int, default=None)
+    ap.add_argument("--max-eval-samples", type=int, default=None)
+    ap.add_argument("--w-num", type=float, default=1.0)
+    ap.add_argument("--w-btn", type=float, default=1.0)
+    ap.add_argument("--residual-num", action="store_true")
+    ap.add_argument("--save-model", action="store_true")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    cfg = {k: v for k, v in vars(args).items() if k not in ("data", "out")}
+    data = load_dataset(args.data)
+    res = train(cfg, data, args.out)
+    print(json.dumps({"test": res["test"], "params": res["params"],
+                      "seconds": res["seconds"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
