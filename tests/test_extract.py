@@ -75,6 +75,7 @@ def test_extract_tick_only_probe_only_for_eof(tmp_path, fake_demoparser2):
     from src.extract import extract
 
     created = []
+    all_calls = []
     orig = fake_demoparser2.DemoParser
 
     class _Tracking(orig):
@@ -82,11 +83,80 @@ def test_extract_tick_only_probe_only_for_eof(tmp_path, fake_demoparser2):
             super().__init__(path)
             created.append(self)
 
+        def parse_ticks(self, wanted_props, ticks=None, **kw):
+            all_calls.append(list(wanted_props))
+            return super().parse_ticks(wanted_props, ticks=ticks, **kw)
+
     fake_demoparser2.DemoParser = _Tracking
     extract("fake.dem", str(tmp_path / "raw"), chunk_ticks=128)
     assert created, "parser was not constructed"
-    calls = created[0].calls
-    tick_only = [i for i, c in enumerate(calls) if c == ["tick"]]
-    # exactly one tick-only parse: the end-of-demo confirmation, issued
-    # last (after the first empty chunk [256, 384) past the 256-tick demo)
-    assert tick_only == [len(calls) - 1], calls
+    tick_only = [i for i, c in enumerate(all_calls) if c == ["tick"]]
+    # exactly one tick-only parse across all parser instances: the
+    # end-of-demo confirmation, issued last (after the first empty chunk
+    # [256, 384) past the 256-tick demo)
+    assert tick_only == [len(all_calls) - 1], all_calls
+
+
+def _concat(out_dir):
+    parts = sorted(out_dir.glob("*.parquet"))
+    return pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+
+
+def test_extract_parallel_matches_sequential(tmp_path, fake_demoparser2):
+    from src.extract import extract
+
+    extract("fake.dem", str(tmp_path / "seq"), chunk_ticks=128)
+    extract("fake.dem", str(tmp_path / "par"), chunk_ticks=128, workers=2)
+    pd.testing.assert_frame_equal(_concat(tmp_path / "seq"),
+                                  _concat(tmp_path / "par"))
+
+
+class _GapParser:
+    """384 ticks with a one-chunk data gap on [128, 256); data resumes."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def parse_header(self):
+        return {"map_name": "de_mirage", "patch_version": "1", "server_name": "test"}
+
+    def parse_ticks(self, wanted_props, ticks=None, **kw):
+        tick_list = list(ticks) if ticks is not None else list(range(384))
+        rows = []
+        for t in tick_list:
+            if t >= 384 or 128 <= t < 256:
+                continue
+            for sid in (1, 2):
+                row = {"tick": t, "steamid": sid, "name": f"p{sid}",
+                       "X": float(t), "active_weapon_name": "ak47"}
+                if "inventory" in wanted_props:
+                    row["inventory"] = (["weapon_hegrenade"] if t >= 300
+                                        else ["ak47"])
+                rows.append(row)
+        return pd.DataFrame(rows)
+
+
+@pytest.fixture
+def gap_demoparser2(monkeypatch):
+    mod = types.ModuleType("demoparser2")
+    mod.DemoParser = _GapParser
+    monkeypatch.setitem(sys.modules, "demoparser2", mod)
+    return mod
+
+
+def test_extract_parallel_gap_and_max_ticks(tmp_path, gap_demoparser2):
+    from src.extract import extract
+
+    extract("fake.dem", str(tmp_path / "seq"), chunk_ticks=128)
+    extract("fake.dem", str(tmp_path / "par"), chunk_ticks=128, workers=2)
+    a, b = _concat(tmp_path / "seq"), _concat(tmp_path / "par")
+    pd.testing.assert_frame_equal(a, b)
+    assert sorted(a["tick"].unique().tolist()) == (
+        list(range(0, 128)) + list(range(256, 384)))
+
+    extract("fake.dem", str(tmp_path / "seq_m"), chunk_ticks=128, max_ticks=200)
+    extract("fake.dem", str(tmp_path / "par_m"), chunk_ticks=128,
+            max_ticks=200, workers=2)
+    a, b = _concat(tmp_path / "seq_m"), _concat(tmp_path / "par_m")
+    pd.testing.assert_frame_equal(a, b)
+    assert a["tick"].max() == 127  # chunk [128, 256) is a gap; hard_stop=200
