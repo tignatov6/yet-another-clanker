@@ -143,7 +143,9 @@ def train_action_rows(hist, act, pid, tick, horizon, idx=None, chunk=50_000):
     all target rows in split order) matches the previous implementation
     exactly, so the statistics derived from these rows are unchanged.
     Used for Normalizer / pos_weight so no val/test future leaks into the
-    training statistics.
+    training statistics. train() itself uses _train_stats below, which
+    computes the same statistics streamed (no rows matrix materialised);
+    this helper remains for tests/compatibility.
     """
     if idx is None:
         idx = np.arange(len(tick))
@@ -176,6 +178,59 @@ def train_action_rows(hist, act, pid, tick, horizon, idx=None, chunk=50_000):
         out[o:o + len(fin)] = fin
         o += len(fin)
     return out
+
+
+def _train_stats(ctx, hist, act, pid, tick, tr, horizon, chunk=50_000):
+    """Normalizer + button pos_weight from the train split, streamed.
+
+    Accumulates count/sum/sumsq over exactly the finite hist+target rows
+    of train_action_rows(idx=tr) in chunks, so no [N,H,A] gather and no
+    act-rows matrix (GBs on merged multi-demo data) is materialised --
+    that materialisation OOM-killed training during setup (SIGKILL)
+    before epoch 1, before the model ever reached the GPU (VRAM stayed
+    0). Sums are float64: act mean/std thus differ from the materialised
+    float32 computation by ~1e-7 relative; ctx statistics are computed
+    exactly as before on the gathered train copy.
+    """
+    A = hist.shape[-1]
+    count = 0
+    s = np.zeros(A, dtype=np.float64)
+    ss = np.zeros(A, dtype=np.float64)
+    btn = np.zeros(len(BUTTON), dtype=np.float64)
+
+    def acc(rows):
+        nonlocal count, s, ss, btn
+        if len(rows) == 0:
+            return
+        r64 = rows.astype(np.float64)
+        count += len(rows)
+        s += r64.sum(0)
+        ss += (r64 * r64).sum(0)
+        btn += r64[:, BUTTON].sum(0)
+
+    for s0 in range(0, len(tr), chunk):
+        ii = tr[s0:min(s0 + chunk, len(tr))]
+        h = hist[ii].reshape(-1, A)
+        acc(h[np.isfinite(h).all(axis=1)])
+    for s0 in range(0, len(tr), chunk):
+        ii = tr[s0:min(s0 + chunk, len(tr))]
+        y = gather_targets(act, pid[ii], tick[ii], horizon).reshape(-1, A)
+        acc(y[np.isfinite(y).all(axis=1)])
+    if count == 0:
+        raise ValueError("_train_stats: no finite action rows")
+
+    mean64 = s / count
+    var64 = np.maximum(ss / count - mean64 ** 2, 0.0)
+    ctx_tr = ctx[tr]
+    norm = Normalizer.__new__(Normalizer)
+    norm.ctx_mean = ctx_tr.mean(0)
+    norm.ctx_std = ctx_tr.std(0) + 1e-6
+    norm.act_mean = mean64.astype(np.float32)
+    norm.act_std = (np.sqrt(var64) + 1e-6).astype(np.float32)
+    del ctx_tr
+    p = np.clip(btn / count, 1e-4, 1 - 1e-4)
+    w = np.clip((1 - p) / p, 1.0, 5.0)
+    return norm, torch.tensor(w, dtype=torch.float32)
 
 
 def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
@@ -279,26 +334,25 @@ def train(cfg, data, out_dir, verbose=True):
     if cfg.get("max_eval_samples"):
         va = va[:cfg["max_eval_samples"]]
         te = te[:cfg["max_eval_samples"]]
+    _dev = cfg.get("device", "auto")
+    device = (torch.device("cuda" if torch.cuda.is_available() else "cpu")
+              if _dev == "auto" else torch.device(_dev))
+    if verbose:
+        print(f"device={device} (torch {torch.__version__}, "
+              f"cuda_available={torch.cuda.is_available()}) "
+              f"train={len(tr)} val={len(va)} test={len(te)}", flush=True)
     # statistics from the train split only (hist rows + train targets);
-    # the historical code used the full act matrix incl. val/test futures
-    act_rows = train_action_rows(hist, act, pid, tick, horizon, idx=tr)
-    norm = Normalizer(ctx[tr], act_rows)
-    pos_w = buttons_pos_weight(act_rows)
-    del act_rows  # stats done; keeping it for all epochs cost GBs on merged data
+    # the historical code used the full act matrix incl. val/test futures.
+    # Streamed: no act-rows matrix is materialised (see _train_stats).
+    norm, pos_w = _train_stats(ctx, hist, act, pid, tick, tr, horizon)
 
     model = build_model(cfg["arch"], horizon, hist_len,
                         hidden=cfg.get("hidden", 128),
                         layers=cfg.get("layers", 1),
                         dropout=cfg.get("dropout", 0.1),
                         heads=cfg.get("heads", 4))
-    _dev = cfg.get("device", "auto")
-    device = (torch.device("cuda" if torch.cuda.is_available() else "cpu")
-              if _dev == "auto" else torch.device(_dev))
     model.to(device)
     pos_w = pos_w.to(device)
-    if verbose:
-        print(f"device={device} train={len(tr)} val={len(va)} test={len(te)}",
-              flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.get("lr", 2e-3),
                             weight_decay=cfg.get("wd", 1e-4))
     bs = cfg.get("batch_size", 256)
