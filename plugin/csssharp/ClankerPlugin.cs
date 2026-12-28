@@ -32,12 +32,16 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Core.Attributes;
+using System.Runtime.InteropServices;
 using CounterStrikeSharp.API.Modules.Commands;
+using CounterStrikeSharp.API.Modules.Memory;
+using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 
@@ -73,7 +77,7 @@ public class ClankerPlugin : BasePlugin
     public override void Load(bool hotReload)
     {
         RegisterListener<Listeners.OnTick>(OnTick);
-        AddCommand("css_yca_mode", "Clanker mode: shadow|angles|buttons|off", CmdMode);
+        AddCommand("css_yca_mode", "Clanker mode: shadow|angles|buttons|full|off", CmdMode);
         AddCommand("css_yca_watch", "Clanker shadow watch target slot (or 'off')", CmdWatch);
         AddCommand("css_yca_status", "Clanker status", CmdStatus);
         AddCommand("css_yca_leftsign", "Clanker derived left_move sign: 1 or -1", CmdLeftSign);
@@ -92,6 +96,13 @@ public class ClankerPlugin : BasePlugin
 
     public override void Unload(bool hotReload)
     {
+        if (_runCommandHook != null && _runCommandHandler != null)
+        {
+            try { _runCommandHook.Unhook(_runCommandHandler, HookMode.Pre); }
+            catch { /* server is going away anyway */ }
+            _runCommandHook = null;
+            _runCommandHandler = null;
+        }
         _cts?.Cancel();
         _udp?.Close();
         _udp = null;
@@ -100,9 +111,10 @@ public class ClankerPlugin : BasePlugin
 
     // ---- commands ----------------------------------------------------------
     private static string HelpText() =>
-        "yca: css_yca_mode shadow|angles|buttons|off | " +
+        "yca: css_yca_mode shadow|angles|buttons|full|off | " +
         "css_yca_watch <slot|off> | css_yca_status | " +
-        "css_yca_leftsign 1|-1 | css_yca_threshold <0..1>";
+        "css_yca_leftsign 1|-1 | css_yca_threshold <0..1> | " +
+        "full = rewrite bot usercmd via PlayerRunCommand detour (Linux; bots only)";
 
     private static void Reply(CommandInfo info, string msg) =>
         info.ReplyToCommand($"[clanker] {msg}");
@@ -164,7 +176,8 @@ public class ClankerPlugin : BasePlugin
         Reply(info,
             $"mode={_mode} watch={_watchSlot} tick={_tick} " +
             $"last_reply_tick={_lastReplyTick} reply_age_s={age} " +
-            $"queued_steps={queued} sidecar=127.0.0.1:{_sidecarPort}");
+            $"queued_steps={queued} full_hook={(_runCommandHook != null ? "on" : "off")} " +
+            $"sidecar=127.0.0.1:{_sidecarPort}");
     }
 
     // ---- per-tick collection + apply ---------------------------------------
@@ -194,7 +207,16 @@ public class ClankerPlugin : BasePlugin
 
     private void ApplyPredictions()
     {
-        if (_mode is not ("angles" or "buttons")) return;
+        var effective = _mode;
+        if (_mode == "full")
+        {
+            // Hook installed (Linux): predictions are applied from the
+            // PlayerRunCommand detour instead.  Without it (non-Linux or
+            // failed install) "full" degrades to experimental "buttons".
+            if (_runCommandHook != null) return;
+            effective = "buttons";
+        }
+        if (effective is not ("angles" or "buttons")) return;
         foreach (var controller in Utilities.GetPlayers())
         {
             if (!controller.IsBot || !controller.IsValid) continue;
@@ -216,27 +238,44 @@ public class ClankerPlugin : BasePlugin
         }
     }
 
+    // Buttons the model drives (step indices 4..14); everything else keeps
+    // whatever it already had.  Bit positions are the engine's IN_* bits
+    // (CounterStrikeSharp PlayerButtons enum).
+    private const ulong FullControlledMask =
+        (1UL << 0) | (1UL << 1) | (1UL << 2) | (1UL << 3) | (1UL << 4) |   // ATTACK JUMP DUCK FORWARD BACK
+        (1UL << 9) | (1UL << 10) | (1UL << 11) | (1UL << 13) |              // MOVELEFT MOVERIGHT ATTACK2 RELOAD
+        (1UL << 17) | (1UL << 33);                                           // WALK SCOREBOARD
+
+    // Desired held-button mask from one predicted step.
+    // step layout: [d_pitch, d_yaw, fwd, left, FIRE, JUMP, DUCK, FORWARD,
+    //               BACK, LEFT, RIGHT, RIGHTCLICK, RELOAD, SCOREBOARD, WALK]
+    private ulong DesiredHeldMask(float[] step)
+    {
+        ulong held = 0;
+        void Set(ulong bit, bool on) { if (on) held |= bit; }
+        Set(1UL << 0, step[4] > _threshold);                                   // ATTACK
+        Set(1UL << 1, step[5] > _threshold);                                   // JUMP
+        Set(1UL << 2, step[6] > _threshold);                                   // DUCK
+        Set(1UL << 3, step[7] > _threshold || step[2] > 0.5f);                 // FORWARD
+        Set(1UL << 4, step[8] > _threshold || step[2] < -0.5f);                // BACK
+        Set(1UL << 9, step[9] > _threshold || step[3] * _leftSign > 0.5f);     // MOVELEFT
+        Set(1UL << 10, step[10] > _threshold || step[3] * _leftSign < -0.5f);  // MOVERIGHT
+        Set(1UL << 11, step[11] > _threshold);                                 // ATTACK2
+        Set(1UL << 13, step[12] > _threshold);                                 // RELOAD
+        Set(1UL << 33, step[13] > _threshold);                                 // SCOREBOARD
+        Set(1UL << 17, step[14] > _threshold);                                 // WALK
+        return held;
+    }
+
     private void ApplyButtons(CCSPlayerController controller, CCSPlayerPawn pawn, float[] step)
     {
-        // step layout: [d_pitch, d_yaw, fwd, left, FIRE, JUMP, DUCK, FORWARD,
-        //               BACK, LEFT, RIGHT, RIGHTCLICK, RELOAD, SCOREBOARD, WALK]
+        // Best-effort pawn button-state write (mode "buttons"; the bot AI
+        // may overwrite it later in the same tick -- use "full" for real
+        // control).  Only the model-controlled bits are replaced.
         var ms = pawn.MovementServices?.As<CCSPlayer_MovementServices>();
         if (ms == null) return;
         var states = ms.Buttons.ButtonStates;
-        var cur = (PlayerButtons)states[0];
-        void Set(PlayerButtons bit, bool on) =>
-            cur = on ? cur | bit : cur & ~bit;
-        Set(PlayerButtons.Attack, step[4] > _threshold);
-        Set(PlayerButtons.Jump, step[5] > _threshold);
-        Set(PlayerButtons.Duck, step[6] > _threshold);
-        Set(PlayerButtons.Forward, step[7] > _threshold || step[2] > 0.5f);
-        Set(PlayerButtons.Back, step[8] > _threshold || step[2] < -0.5f);
-        Set(PlayerButtons.Moveleft, step[9] > _threshold || step[3] * _leftSign > 0.5f);
-        Set(PlayerButtons.Moveright, step[10] > _threshold || step[3] * _leftSign < -0.5f);
-        Set(PlayerButtons.Attack2, step[11] > _threshold);
-        Set(PlayerButtons.Reload, step[12] > _threshold);
-        Set(PlayerButtons.Walk, step[14] > _threshold);
-        states[0] = (ulong)cur;
+        states[0] = (states[0] & ~FullControlledMask) | DesiredHeldMask(step);
     }
 
     private void ShadowReadout()
@@ -269,6 +308,331 @@ public class ClankerPlugin : BasePlugin
         while (yaw < -180f) yaw += 360f;
         return yaw;
     }
+
+    // ---- full mode: PlayerRunCommand detour (Linux x64 offsets) -----------
+    //
+    // CCSPlayer_MovementServices::PlayerRunCommand(services, cmd) is a
+    // virtual function; a PRE detour lets us rewrite the bot's usercmd
+    // before the engine consumes it -- the only reliable way to drive a
+    // bot (view angles + forward/left move + all button planes) from
+    // CounterStrikeSharp.  Technique and vtable index mirror the
+    // reference project XBribo/CS2-Bot-Controller (Metamod); the field
+    // offsets below were measured from the pinned protobuf-3.21.8
+    // generated classes (s2sdk usercmd/cs_usercmd protos) combined with
+    // BotController's verified PlayerCommand host layout
+    // (sizeof(PlayerCommand)==144 on Linux).  They are NOT verified on
+    // Windows (152 bytes; MSVC protobuf layout may differ), so the hook
+    // is Linux-only; elsewhere "full" falls back to "buttons".
+    private const int FullVtableIndexLinux = 26; // Windows would be 25
+
+    // Field offsets (Linux x64).  PlayerCommand: 16-byte host block
+    // (vptr + cmdNum @+8), then the CSGOUserCmdPB subobject at +16;
+    // every protobuf message carries its _impl_ at +16 with _has_bits_
+    // (uint32) first and _cached_size_ second.
+    private const int CmdBaseOff = 64;        // CSGOUserCmdPB._impl_.base_
+    private const int CmdButtonsOff = 96;     // CInButtonState.m_pButtonStates[0] (member @88 + vptr)
+    private const int CmdHistoryOff = 40;     // CSGOUserCmdPB._impl_.input_history_ (RepeatedPtrField)
+    private const int CmdAttack1Off = 76;     // attack1_start_history_index_
+    private const int CmdAttack2Off = 80;     // attack2_start_history_index_
+    private const int CsgoHasBitsOff = 32;    // CSGOUserCmdPB _impl_._has_bits_ (16 host + 16 impl)
+    private const int BaseButtonsPbOff = 56;  // CBaseUserCmdPB._impl_.buttons_pb_
+    private const int BaseViewAnglesOff = 64; // CBaseUserCmdPB._impl_.viewangles_
+    private const int BaseForwardOff = 88;    // forwardmove_
+    private const int BaseLeftOff = 92;       // leftmove_
+    private const int BaseMouseDxOff = 112;   // mousedx_
+    private const int BaseMouseDyOff = 116;   // mousedy_
+    private const int BaseSubtickOff = 24;    // subtick_moves_ (RepeatedPtrField)
+    private const int PbImplHasBitsOff = 16;  // any PB message: _impl_ @+16, has-bits @+16
+    private const int QaXOff = 24, QaYOff = 28, QaZOff = 32;         // CMsgQAngle x/y/z
+    private const int BtnPb1Off = 24, BtnPb2Off = 32, BtnPb3Off = 40; // CInButtonStatePB states
+    private const int HistViewAnglesOff = 24; // CSGOInputHistoryEntryPB.view_angles_
+    private const int StepButtonOff = 24;     // CSubtickMoveStep.button_
+    private const int StepPressedOff = 32;    // pressed_
+    private const int StepAnalogFwdOff = 40;  // analog_forward_delta_
+    private const int StepAnalogLeftOff = 44; // analog_left_delta_
+    private const int StepPitchDeltaOff = 48; // pitch_delta_
+    private const int StepYawDeltaOff = 52;   // yaw_delta_
+    private const int RpfSizeOff = 8;         // RepeatedPtrField.current_size_
+    private const int RpfRepOff = 16;         // RepeatedPtrField.rep_
+    private const int RepElementsOff = 8;     // Rep.elements[]
+
+    private void TryInstallRunCommandHook()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            Logger.LogWarning(
+                "[clanker] full mode: command offsets verified only on Linux; " +
+                "PlayerRunCommand hook disabled, 'full' behaves like 'buttons'");
+            return;
+        }
+        try
+        {
+            _runCommandHook = new VirtualFunctionVoid<IntPtr, IntPtr>(
+                "CCSPlayer_MovementServices", FullVtableIndexLinux);
+            if (_runCommandHook.Handle == IntPtr.Zero)
+            {
+                Logger.LogWarning(
+                    "[clanker] full mode: vtable symbol CCSPlayer_MovementServices " +
+                    "not resolved; 'full' behaves like 'buttons'");
+                _runCommandHook = null;
+                return;
+            }
+            _runCommandHandler = OnPlayerRunCommand;
+            _runCommandHook.Hook(_runCommandHandler, HookMode.Pre);
+            Logger.LogInformation(
+                "[clanker] full mode: PlayerRunCommand hook installed (vtable idx {Idx})",
+                FullVtableIndexLinux);
+        }
+        catch (Exception e)
+        {
+            _runCommandHook = null;
+            _runCommandHandler = null;
+            Logger.LogError(e,
+                "[clanker] full mode: PlayerRunCommand hook failed; 'full' behaves like 'buttons'");
+        }
+    }
+
+    // (Re)build services-ptr -> slot for live bots.  Called every tick in
+    // full mode; pawn/movement-services objects are stable while alive,
+    // so the map also covers commands generated between our OnTick runs.
+    private void RefreshServicesMap()
+    {
+        var fresh = new Dictionary<IntPtr, int>();
+        foreach (var controller in Utilities.GetPlayers())
+        {
+            try
+            {
+                if (!controller.IsBot || !controller.IsValid || !controller.PawnIsAlive) continue;
+                var pawn = controller.PlayerPawn.Value;
+                if (pawn == null || !pawn.IsValid) continue;
+                var ms = pawn.MovementServices?.As<CCSPlayer_MovementServices>();
+                if (ms == null) continue;
+                fresh[ms.Handle] = controller.Slot;
+            }
+            catch { /* skip this player this tick */ }
+        }
+        lock (_mapLock)
+        {
+            _servicesToSlot.Clear();
+            foreach (var kv in fresh) _servicesToSlot[kv.Key] = kv.Value;
+        }
+    }
+
+    private HookResult OnPlayerRunCommand(DynamicHook hook)
+    {
+        try
+        {
+            if (_mode != "full") return HookResult.Continue;
+            var services = hook.GetParam<IntPtr>(0);
+            var cmd = hook.GetParam<IntPtr>(1);
+            if (!Plausible(services) || !Plausible(cmd)) return HookResult.Continue;
+
+            int slot;
+            lock (_mapLock)
+            {
+                // Humans and unknown pawns are never in the map: untouched.
+                if (!_servicesToSlot.TryGetValue(services, out slot))
+                    return HookResult.Continue;
+            }
+
+            // PlayerRunCommand can fire more than once for the same
+            // command number; apply (and consume a prediction) only once.
+            var cmdNum = Marshal.ReadInt32(cmd, 8);
+            if (cmdNum <= 0 || cmdNum > 2_000_000_000) return HookResult.Continue;
+            lock (_mapLock)
+            {
+                if (_lastCmdNumBySlot.TryGetValue(slot, out var last) && last == cmdNum)
+                    return HookResult.Continue;
+                _lastCmdNumBySlot[slot] = cmdNum;
+            }
+
+            float[]? step;
+            lock (_stateLock)
+            {
+                if (!_queues.TryGetValue(slot, out var q) || q.Count == 0)
+                    return HookResult.Continue; // no fresh prediction: bot keeps its own command
+                step = q.Dequeue();
+                if (q.Count > 40) q.Clear();
+            }
+
+            ApplyStepToCommand(cmd, slot, step);
+        }
+        catch (Exception e)
+        {
+            if (_tick - _errorLogTick > 640)
+            {
+                _errorLogTick = _tick;
+                Logger.LogError(e, "[clanker] PlayerRunCommand hook error");
+            }
+        }
+        return HookResult.Continue;
+    }
+
+    private void ApplyStepToCommand(IntPtr cmd, int slot, float[] step)
+    {
+        var held = DesiredHeldMask(step);
+        var mask = FullControlledMask;
+
+        ulong prevHeld;
+        lock (_mapLock)
+        {
+            _prevHeldBySlot.TryGetValue(slot, out prevHeld);
+            _prevHeldBySlot[slot] = held;
+        }
+
+        // CInButtonState planes: [0]=final hold, [1]=changed vs previous
+        // tick (press/release edge), [2]=unused for forced bits.  This is
+        // BotController's ApplyUsercmdControls math for a constant mask.
+        var s0 = (ulong)Marshal.ReadInt64(cmd, CmdButtonsOff);
+        var s1 = (ulong)Marshal.ReadInt64(cmd, CmdButtonsOff + 8);
+        var s2 = (ulong)Marshal.ReadInt64(cmd, CmdButtonsOff + 16);
+        s0 = (s0 & ~mask) | held;
+        s1 = (s1 & ~mask) | ((prevHeld ^ held) & mask);
+        s2 &= ~mask;
+        Marshal.WriteInt64(cmd, CmdButtonsOff, (long)s0);
+        Marshal.WriteInt64(cmd, CmdButtonsOff + 8, (long)s1);
+        Marshal.WriteInt64(cmd, CmdButtonsOff + 16, (long)s2);
+
+        var basePtr = Marshal.ReadIntPtr(cmd, CmdBaseOff);
+        if (!Plausible(basePtr)) return; // buttons (the critical part) are already written
+
+        // Protobuf mirror of the same button planes.
+        var buttonsPb = Marshal.ReadIntPtr(basePtr, BaseButtonsPbOff);
+        if (Plausible(buttonsPb))
+        {
+            Marshal.WriteInt64(buttonsPb, BtnPb1Off, (long)s0);
+            Marshal.WriteInt64(buttonsPb, BtnPb2Off, (long)s1);
+            Marshal.WriteInt64(buttonsPb, BtnPb3Off, (long)s2);
+            OrHasBits(buttonsPb, PbImplHasBitsOff, 0x07u); // buttonstate1|2|3 present
+        }
+
+        // Analog move axes replace whatever the bot AI chose.
+        WriteF(basePtr, BaseForwardOff, Math.Clamp(step[2], -1f, 1f));
+        WriteF(basePtr, BaseLeftOff, Math.Clamp(step[3] * _leftSign, -1f, 1f));
+        OrHasBits(basePtr, PbImplHasBitsOff, 0x40u | 0x80u); // forwardmove|leftmove present
+
+        // View angles: command angles + predicted delta, mirrored into
+        // every input-history entry so interp/shooting agree.
+        var viewAngles = Marshal.ReadIntPtr(basePtr, BaseViewAnglesOff);
+        if (Plausible(viewAngles))
+        {
+            var pitch = Math.Clamp(ReadF(viewAngles, QaXOff) + step[0], -89f, 89f);
+            var yaw = Wrap180(ReadF(viewAngles, QaYOff) + step[1]);
+            WriteQAngle(viewAngles, pitch, yaw);
+            WriteHistoryAngles(cmd, pitch, yaw);
+            ClearMouseDelta(basePtr);
+            SyncPawnAngles(slot, pitch, yaw);
+        }
+
+        ClearSubtickDeltas(basePtr, mask);
+
+        // No fire pressed -> no stale AI history index may register a shot.
+        if ((held & 1UL) == 0)
+        {
+            Marshal.WriteInt32(cmd, CmdAttack1Off, -1);
+            OrHasBits(cmd, CsgoHasBitsOff, 0x20u);
+        }
+        if ((held & (1UL << 11)) == 0)
+        {
+            Marshal.WriteInt32(cmd, CmdAttack2Off, -1);
+            OrHasBits(cmd, CsgoHasBitsOff, 0x40u);
+        }
+    }
+
+    private static void WriteQAngle(IntPtr qa, float pitch, float yaw)
+    {
+        WriteF(qa, QaXOff, pitch);
+        WriteF(qa, QaYOff, yaw);
+        WriteF(qa, QaZOff, 0f);
+        OrHasBits(qa, PbImplHasBitsOff, 0x07u); // x|y|z present
+    }
+
+    private static void WriteHistoryAngles(IntPtr cmd, float pitch, float yaw)
+    {
+        var count = Marshal.ReadInt32(cmd, CmdHistoryOff + RpfSizeOff);
+        if (count <= 0 || count > 64) return;
+        var rep = Marshal.ReadIntPtr(cmd, CmdHistoryOff + RpfRepOff);
+        if (!Plausible(rep)) return;
+        var elements = IntPtr.Add(rep, RepElementsOff);
+        for (var i = 0; i < count; i++)
+        {
+            var entry = Marshal.ReadIntPtr(elements, i * IntPtr.Size);
+            if (!Plausible(entry)) continue;
+            var qa = Marshal.ReadIntPtr(entry, HistViewAnglesOff);
+            if (!Plausible(qa)) continue;
+            WriteQAngle(qa, pitch, yaw);
+        }
+    }
+
+    private static void ClearMouseDelta(IntPtr basePtr)
+    {
+        // clear_mousedx()/clear_mousedy() equivalents.
+        Marshal.WriteInt32(basePtr, BaseMouseDxOff, 0);
+        Marshal.WriteInt32(basePtr, BaseMouseDyOff, 0);
+        AndHasBits(basePtr, PbImplHasBitsOff, ~(0x1000u | 0x2000u));
+    }
+
+    private static void ClearSubtickDeltas(IntPtr basePtr, ulong controlledMask)
+    {
+        var count = Marshal.ReadInt32(basePtr, BaseSubtickOff + RpfSizeOff);
+        if (count <= 0 || count > 64) return;
+        var rep = Marshal.ReadIntPtr(basePtr, BaseSubtickOff + RpfRepOff);
+        if (!Plausible(rep)) return;
+        var elements = IntPtr.Add(rep, RepElementsOff);
+        for (var i = 0; i < count; i++)
+        {
+            var step = Marshal.ReadIntPtr(elements, i * IntPtr.Size);
+            if (!Plausible(step)) continue;
+            // Our axes/angles replace any subtick analog deltas the AI added.
+            WriteF(step, StepAnalogFwdOff, 0f);
+            WriteF(step, StepAnalogLeftOff, 0f);
+            WriteF(step, StepPitchDeltaOff, 0f);
+            WriteF(step, StepYawDeltaOff, 0f);
+            AndHasBits(step, PbImplHasBitsOff, ~(0x08u | 0x10u | 0x20u | 0x40u)); // analog_f|analog_l|pitch|yaw
+            // Strip controlled buttons out of subtick steps (mirrors BotController).
+            var btn = (ulong)Marshal.ReadInt64(step, StepButtonOff);
+            var remaining = btn & ~controlledMask;
+            if (remaining != btn)
+            {
+                Marshal.WriteInt64(step, StepButtonOff, (long)remaining);
+                if (remaining == 0) Marshal.WriteByte(step, StepPressedOff, 0);
+            }
+        }
+    }
+
+    private void SyncPawnAngles(int slot, float pitch, float yaw)
+    {
+        // Keep the pawn's eye angles in step with the rewritten command so
+        // next tick's observed state (and the sidecar history) reflects
+        // what the model drove.  Best effort: never break the detour.
+        try
+        {
+            var controller = Utilities.GetPlayerFromSlot(slot);
+            var pawn = controller?.PlayerPawn.Value;
+            if (controller == null || pawn == null || !pawn.IsValid || !controller.IsBot) return;
+            var ang = pawn.EyeAngles;
+            ang.X = pitch;
+            ang.Y = yaw;
+            ang.Z = 0f;
+        }
+        catch { /* best effort only */ }
+    }
+
+    private static bool Plausible(IntPtr p) => p != IntPtr.Zero && (p.ToInt64() & 7) == 0;
+
+    private static float ReadF(IntPtr p, int off) =>
+        BitConverter.Int32BitsToSingle(Marshal.ReadInt32(p, off));
+
+    private static void WriteF(IntPtr p, int off, float v) =>
+        Marshal.WriteInt32(p, off, BitConverter.SingleToInt32Bits(v));
+
+    // Raw protobuf field writes must also flip the field's has-bit, like
+    // the generated setters do (uint32 word at _impl_+0).
+    private static void OrHasBits(IntPtr obj, int off, uint mask) =>
+        Marshal.WriteInt32(obj, off, Marshal.ReadInt32(obj, off) | (int)mask);
+
+    private static void AndHasBits(IntPtr obj, int off, uint mask) =>
+        Marshal.WriteInt32(obj, off, Marshal.ReadInt32(obj, off) & (int)mask);
 
     // ---- packet building (plugin/protocol.py v1) ----------------------------
     private byte[]? BuildPacket(int tick)

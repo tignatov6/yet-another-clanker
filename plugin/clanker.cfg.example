@@ -7,6 +7,11 @@
 // shadow  = observe only, show predictions to the watched player (default)
 // angles  = drive bots' view angles from predictions
 // buttons = angles + experimental button-state writes (see plugin README)
+// full    = FULL bot control: rewrite each bot's usercmd (angles, analog
+//           move, buttons) via a PlayerRunCommand detour. Linux servers
+//           only -- elsewhere it silently falls back to "buttons".
+//           Check !yca_status (full_hook=on/off) after enabling. Test on
+//           a local server first: game updates can shift the offsets.
 // off     = plugin idle
 css_yca_mode shadow
 
