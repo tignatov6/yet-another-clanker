@@ -6,6 +6,13 @@ Usage:
 
 The script writes results.json (metrics + config) and, with --save-model,
 the checkpoint + normalisation statistics.
+
+Training tensors move to --device (default "auto": CUDA when available,
+else CPU; previously the GPU was silently ignored and everything ran on
+CPU). The statistics step is chunked and its big intermediates are freed
+before the epoch loop -- on merged multi-demo datasets the old code held
+several full copies of the data (hist[tr], act_rows, two more filtered
+copies) and Colab kernels died with SIGKILL (OOM) before epoch 1.
 """
 import argparse
 import json
@@ -65,7 +72,10 @@ class Normalizer:
         a = np.asarray(act)
         if a.ndim == 3:
             a = a[np.isfinite(a).all(axis=2)]
-        else:
+        elif not np.isfinite(a).all():
+            # 2D rows produced by train_action_rows are already
+            # finite-filtered; skip the extra full copy (the statistics
+            # over the same rows are identical either way)
             a = a[np.isfinite(a).all(axis=1)]
         if len(a) == 0:
             raise ValueError("Normalizer: no finite action rows")
@@ -115,7 +125,7 @@ def buttons_pos_weight(act):
     a = np.asarray(act)
     if a.ndim == 3:
         a = a[np.isfinite(a).all(axis=2)]
-    else:
+    elif not np.isfinite(a).all():
         a = a[np.isfinite(a).all(axis=1)]
     if len(a) == 0:
         raise ValueError("buttons_pos_weight: no finite action rows")
@@ -124,22 +134,48 @@ def buttons_pos_weight(act):
     return torch.tensor(w, dtype=torch.float32)
 
 
-def train_action_rows(hist, act, pid, tick, horizon, chunk=50_000):
+def train_action_rows(hist, act, pid, tick, horizon, idx=None, chunk=50_000):
     """Finite action rows belonging to the train split (hist + targets).
 
-    Chunked so the [N, H, A] target gather never materialises at once.
+    Chunked over the split indices `idx` (default: all samples) so neither
+    a full hist[idx] copy nor the [N, H, A] target gather ever
+    materialises at once. Row order (all hist rows in split order, then
+    all target rows in split order) matches the previous implementation
+    exactly, so the statistics derived from these rows are unchanged.
     Used for Normalizer / pos_weight so no val/test future leaks into the
     training statistics.
     """
-    rows = []
-    h = hist.reshape(-1, hist.shape[-1])
-    rows.append(h[np.isfinite(h).all(axis=1)])
-    for s in range(0, len(tick), chunk):
-        e = min(s + chunk, len(tick))
-        y = gather_targets(act, pid[s:e], tick[s:e], horizon)
-        y = y.reshape(-1, y.shape[-1])
-        rows.append(y[np.isfinite(y).all(axis=1)])
-    return np.concatenate(rows).astype(np.float32)
+    if idx is None:
+        idx = np.arange(len(tick))
+    A = hist.shape[-1]
+    # pass 1: count finite rows (hist segment, then targets segment) so the
+    # result can be preallocated -- collecting pieces + np.concatenate
+    # would transiently double the (large) output's footprint
+    n_rows = 0
+    for s in range(0, len(idx), chunk):
+        ii = idx[s:min(s + chunk, len(idx))]
+        h = hist[ii].reshape(-1, A)
+        n_rows += int(np.isfinite(h).all(axis=1).sum())
+    for s in range(0, len(idx), chunk):
+        ii = idx[s:min(s + chunk, len(idx))]
+        y = gather_targets(act, pid[ii], tick[ii], horizon).reshape(-1, A)
+        n_rows += int(np.isfinite(y).all(axis=1).sum())
+    # pass 2: fill the preallocated output in the same order
+    out = np.empty((n_rows, A), dtype=np.float32)
+    o = 0
+    for s in range(0, len(idx), chunk):
+        ii = idx[s:min(s + chunk, len(idx))]
+        h = hist[ii].reshape(-1, A)
+        fin = h[np.isfinite(h).all(axis=1)]
+        out[o:o + len(fin)] = fin
+        o += len(fin)
+    for s in range(0, len(idx), chunk):
+        ii = idx[s:min(s + chunk, len(idx))]
+        y = gather_targets(act, pid[ii], tick[ii], horizon).reshape(-1, A)
+        fin = y[np.isfinite(y).all(axis=1)]
+        out[o:o + len(fin)] = fin
+        o += len(fin)
+    return out
 
 
 def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
@@ -161,16 +197,17 @@ def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
 @torch.no_grad()
 def evaluate(model, ctx, hist, act, pid, tick, horizon, norm, batch=2048):
     model.eval()
+    device = next(model.parameters()).device
     n = len(ctx)
     preds, tgts, valids = [], [], []
     for s in range(0, n, batch):
         e = min(s + batch, n)
-        c = torch.from_numpy(norm.norm_ctx(ctx[s:e]))
-        h = torch.from_numpy(norm.norm_act(hist[s:e]))
+        c = torch.from_numpy(norm.norm_ctx(ctx[s:e])).to(device)
+        h = torch.from_numpy(norm.norm_act(hist[s:e])).to(device)
         y = gather_targets(act, pid[s:e], tick[s:e], horizon)
         v = np.isfinite(y).all(2)
         p = model(c, h)
-        preds.append(p.numpy())
+        preds.append(p.detach().cpu().numpy())
         tgts.append(y)
         valids.append(v)
     return np.concatenate(preds), np.concatenate(tgts), np.concatenate(valids)
@@ -244,15 +281,24 @@ def train(cfg, data, out_dir, verbose=True):
         te = te[:cfg["max_eval_samples"]]
     # statistics from the train split only (hist rows + train targets);
     # the historical code used the full act matrix incl. val/test futures
-    act_rows = train_action_rows(hist[tr], act, pid[tr], tick[tr], horizon)
+    act_rows = train_action_rows(hist, act, pid, tick, horizon, idx=tr)
     norm = Normalizer(ctx[tr], act_rows)
     pos_w = buttons_pos_weight(act_rows)
+    del act_rows  # stats done; keeping it for all epochs cost GBs on merged data
 
     model = build_model(cfg["arch"], horizon, hist_len,
                         hidden=cfg.get("hidden", 128),
                         layers=cfg.get("layers", 1),
                         dropout=cfg.get("dropout", 0.1),
                         heads=cfg.get("heads", 4))
+    _dev = cfg.get("device", "auto")
+    device = (torch.device("cuda" if torch.cuda.is_available() else "cpu")
+              if _dev == "auto" else torch.device(_dev))
+    model.to(device)
+    pos_w = pos_w.to(device)
+    if verbose:
+        print(f"device={device} train={len(tr)} val={len(va)} test={len(te)}",
+              flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.get("lr", 2e-3),
                             weight_decay=cfg.get("wd", 1e-4))
     bs = cfg.get("batch_size", 256)
@@ -289,9 +335,10 @@ def train(cfg, data, out_dir, verbose=True):
             yt[..., NUMERIC] = (yt[..., NUMERIC] - norm.act_mean[NUMERIC]) / \
                 norm.act_std[NUMERIC]
             yt = np.where(np.isfinite(yt), yt, 0.0)
-            pred = model(c[keep], h[keep])
-            loss, ln, lb = loss_fn(pred, torch.from_numpy(yt.astype("float32")),
-                                  torch.from_numpy(v), pos_w, w_num, w_btn)
+            pred = model(c[keep].to(device), h[keep].to(device))
+            loss, ln, lb = loss_fn(
+                pred, torch.from_numpy(yt.astype("float32")).to(device),
+                torch.from_numpy(v).to(device), pos_w, w_num, w_btn)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -307,6 +354,7 @@ def train(cfg, data, out_dir, verbose=True):
                                 tick[te], horizon, norm,
                                 batch=cfg.get("eval_batch", 2048))
     met = metrics(pred, tgt, valid, norm, hist_last_all[te], horizon, residual)
+    del pred, tgt, valid
     predv, tgtv, validv = evaluate(model, ctx[va], hist[va], act, pid[va],
                                    tick[va], horizon, norm)
     metv = metrics(predv, tgtv, validv, norm, hist_last_all[va], horizon,
@@ -348,6 +396,8 @@ def main():
                          "checkpoint config so inference can match it; "
                          "the shipped final checkpoint predates this and "
                          "is implicitly 'legacy')")
+    ap.add_argument("--device", default="auto",
+                    help="auto (cuda if available else cpu), cpu, or cuda[:N]")
     ap.add_argument("--save-model", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
