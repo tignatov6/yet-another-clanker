@@ -9,7 +9,7 @@
 //
 // Commands (usable from chat as !yca_* or !yca_* without css_ prefix in
 // some builds, and from server.cfg / RCON):
-//   css_yca_mode shadow|angles|buttons|off
+//   css_yca_mode shadow|angles|buttons|full|off
 //   css_yca_watch <slot|off>     -- shadow-mode chat readout target
 //   css_yca_status               -- mode, sidecar reachability, queue sizes
 //   css_yca_leftsign 1|-1        -- flip derived left_move sign if needed
@@ -89,6 +89,7 @@ public class ClankerPlugin : BasePlugin
         _udp.Connect(IPAddress.Loopback, _sidecarPort);
         var ct = _cts.Token;
         _ = Task.Run(() => ReceiveLoop(ct), ct);
+        TryInstallRunCommandHook(); // Linux-only; no-op + warning elsewhere
         Logger.LogInformation(
             "[clanker] loaded, mode={Mode}, sidecar={Addr}:{Port}",
             _mode, IPAddress.Loopback, _sidecarPort);
@@ -122,13 +123,13 @@ public class ClankerPlugin : BasePlugin
     private void CmdMode(CCSPlayerController? player, CommandInfo info)
     {
         var arg = info.GetArg(1).Trim().ToLowerInvariant();
-        if (arg is "shadow" or "angles" or "buttons" or "off")
+        if (arg is "shadow" or "angles" or "buttons" or "full" or "off")
         {
             _mode = arg;
             lock (_stateLock) { _queues.Clear(); }
             Reply(info, $"mode = {arg}");
         }
-        else Reply(info, $"unknown mode '{arg}'. Use shadow|angles|buttons|off");
+        else Reply(info, $"unknown mode '{arg}'. Use shadow|angles|buttons|full|off");
     }
 
     private void CmdWatch(CCSPlayerController? player, CommandInfo info)
@@ -234,7 +235,8 @@ public class ClankerPlugin : BasePlugin
             var ang = pawn.EyeAngles;
             ang.X = Math.Clamp(ang.X + step[0], -89f, 89f);
             ang.Y = Wrap180(ang.Y + step[1]);
-            if (_mode == "buttons") ApplyButtons(controller, pawn, step);
+            pawn.EyeAngles = ang;
+            if (effective == "buttons") ApplyButtons(controller, pawn, step);
         }
     }
 
