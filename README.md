@@ -209,6 +209,9 @@ Linux, офсеты сняты пробником по protobuf-3.21.8, на Win
   [`docs/INSTALL_PLUGIN_RU.md`](docs/INSTALL_PLUGIN_RU.md).
 * Кратко: [`plugin/README.md`](plugin/README.md); проверка без игры:
   `python plugin/sim_client.py --transport direct`.
+* Обучение с нуля в Google Colab (автоматически скачать N демо →
+  датасет → обучить GRU H=20 → скачать `model.pt`; бонусом экспорт
+  в `.npz` для плагина): [`notebooks/train_colab.ipynb`](notebooks/train_colab.ipynb).
 
 **Эрата (аудит 2026-12-28, [`docs/AUDIT_RU.md`](docs/AUDIT_RU.md)):**
 при обучении shipped-чекпойнта в признаках были три согласованных бага —
