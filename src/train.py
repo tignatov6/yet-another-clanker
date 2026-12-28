@@ -649,6 +649,29 @@ def train(cfg, data, out_dir, verbose=True):
     hist_last_all = hist[:, -1, :]
     t0 = time.time()
     log = []
+    res = {"config": cfg, "n_train": int(len(tr)), "n_val": int(len(va)),
+           "n_test": int(len(te)), "test": None, "val": None,
+           "train_log": log, "seconds": 0.0,
+           "params": int(sum(p.numel() for p in model.parameters()))}
+
+    def _write_results():
+        with open(os.path.join(out_dir, "results.json"), "w") as fh:
+            json.dump(res, fh, indent=2)
+
+    def _save_checkpoint():
+        # Provisional results.json (test/val=null until evaluated) plus,
+        # with --save-model, an atomic model.pt (tmp + replace): called
+        # after EVERY epoch and once more before evaluation, so a silent
+        # death (OOM kill / dropped Colab runtime) at any point keeps
+        # the last completed epoch's weights instead of losing the run.
+        res["seconds"] = time.time() - t0
+        _write_results()
+        if cfg.get("save_model"):
+            _tmp = os.path.join(out_dir, "model.pt.tmp")
+            torch.save({"state_dict": model.state_dict(), "config": cfg,
+                        "norm": norm.to_dict()}, _tmp)
+            os.replace(_tmp, os.path.join(out_dir, "model.pt"))
+
     for ep in range(epochs):
         model.train()
         perm = tr.copy()
@@ -710,26 +733,9 @@ def train(cfg, data, out_dir, verbose=True):
         if verbose:
             print(msg, flush=True)
         log.append({"epoch": ep + 1, "loss": tot / max(nb, 1)})
+        _save_checkpoint()
 
-    res = {"config": cfg, "n_train": int(len(tr)), "n_val": int(len(va)),
-           "n_test": int(len(te)), "test": None, "val": None,
-           "train_log": log, "seconds": time.time() - t0,
-           "params": int(sum(p.numel() for p in model.parameters()))}
-
-    def _write_results():
-        with open(os.path.join(out_dir, "results.json"), "w") as fh:
-            json.dump(res, fh, indent=2)
-
-    # Checkpoint BEFORE evaluation. The eval stage used to be where the
-    # process died silently (OOM at the metrics peak / runtime dropped),
-    # taking the trained model with it because saving happened last.
-    # Now model.pt + a provisional results.json hit disk first (results
-    # are rewritten after each split), so a death during eval keeps the
-    # weights; test=None in results.json marks "trained, not evaluated".
-    _write_results()
-    if cfg.get("save_model"):
-        torch.save({"state_dict": model.state_dict(), "config": cfg,
-                    "norm": norm.to_dict()}, os.path.join(out_dir, "model.pt"))
+    _save_checkpoint()
     if verbose:
         print("[train] checkpoint saved (model.pt + provisional results.json); "
               "evaluating splits (streamed)...", flush=True)
