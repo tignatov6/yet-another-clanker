@@ -1,0 +1,20 @@
+// yet-another-clanker -- example server config fragment.
+// Copy to your CS2 dedicated server's csgo/cfg/clanker.cfg and exec it
+// from server.cfg (or run the css_yca_* commands manually in console).
+//
+// Chat commands work too: !yca_mode angles / !yca_watch 3 / !yca_status
+
+// shadow  = observe only, show predictions to the watched player (default)
+// angles  = drive bots' view angles from predictions
+// buttons = angles + experimental button-state writes (see plugin README)
+// off     = plugin idle
+css_yca_mode shadow
+
+// Uncomment to watch a player's live predictions in chat (slot number):
+// css_yca_watch 1
+
+// Practice-with-bots friendly settings for a LOCAL server are in
+// docs/INSTALL_PLUGIN_RU.md; nothing here touches VAC-secured servers.
+
+// If predicted strafing looks mirrored, flip the derived left_move sign:
+// css_yca_leftsign -1

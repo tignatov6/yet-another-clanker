@@ -158,12 +158,16 @@ MAE 0.5062 против persistence 0.2414 на демо Valve (билд 10847).
 ## 5. Воспроизведение
 
 ```bash
-pip install demoparser2 torch pyarrow pandas numpy
+pip install -r requirements.txt
 python -m src.extract  --demo <file.dem> --out data/raw/<name>
 python -m src.build_dataset --raw data/raw/<name> --out data/ds_<name> --stride 6
 python -m src.sweep --config configs/sweep.json --stages all
 python -m src.report
 ```
+
+(`build_dataset` по умолчанию пишет исправленные признаки `--layout fixed`;
+все сохранённые результаты и shipped-чекпойнт соответствуют исторической
+раскладке `--layout legacy` — см. эрату в §7.)
 
 Демо не хранится в репозитории (большие бинарники): обучающее —
 `cs2_hltv_inferno.dem` (538 МБ), внешний тест — `cs2_valve_mirage.dem`
@@ -184,3 +188,32 @@ python -m src.report
   перекрывающиеся окна между train/test — метрики на ds_inferno оптимистичны;
   строгий вариант — `--split time` в `src/train.py` и внешний тест на Mirage
   (`src/eval_demo.py`, см. `results/eval_mirage.json`).
+
+---
+
+## 7. Серверный плагин и живой инференс
+
+Модель можно запустить на CS2 dedicated server: C#-плагин на
+CounterStrikeSharp собирает состояние игроков каждый тик и шлёт его
+в локальный Python-sidecar (`plugin/inference_server.py`, чистый numpy +
+экспортированные веса `plugin/clanker_gru.npz`), который отвечает
+предсказанием следующих 20 тиков. Режимы: `shadow` (только показ),
+`angles` (боты смотрят предсказаниями), `buttons` (плюс кнопки).
+
+* Установка на свой (в т.ч. локальный) сервер и способ попробовать
+  без сервера (запись демо в офлайн-практике + `src/predict_demo.py`):
+  [`docs/INSTALL_PLUGIN_RU.md`](docs/INSTALL_PLUGIN_RU.md).
+* Кратко: [`plugin/README.md`](plugin/README.md); проверка без игры:
+  `python plugin/sim_client.py --transport direct`.
+
+**Эрата (аудит 2026-12-28, [`docs/AUDIT_RU.md`](docs/AUDIT_RU.md)):**
+при обучении shipped-чекпойнта в признаках были три согласованных бага —
+сдвиг раскладки блока врагов/гранат на 3 индекса,
+инверсия знака относительной позиции врагов и утечка одного будущего
+тика в дельтах углов истории. Метрики §4 от этого не страдают (модель
+выучила исторический формат), но живой инференс обязан его повторять:
+поэтому плагин и `build_dataset --layout legacy` воспроизводят
+историческую раскладку, а `--layout fixed` (default) — исправленную,
+для переобучения. Там же — исправленные мелочи (боты с steamid=0,
+утечка статистики нормализации, краши на пустых входах) и полная
+сверка чисел репозитория (29 запусков, чекпойнт, SWEEP.md — совпали).

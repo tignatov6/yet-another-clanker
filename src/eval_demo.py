@@ -42,7 +42,9 @@ def main():
     met["data"] = args.data
     print(json.dumps(met, indent=2))
     if args.out:
-        os.makedirs(os.path.dirname(args.out), exist_ok=True)
+        d = os.path.dirname(args.out)
+        if d:
+            os.makedirs(d, exist_ok=True)
         with open(args.out, "w") as fh:
             json.dump(met, fh, indent=2)
 

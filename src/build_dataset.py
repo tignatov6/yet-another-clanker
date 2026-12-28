@@ -4,6 +4,22 @@ Memory-frugal by design (the sandbox has ~2 GB RAM): the raw demo is read
 once, the per-(player,tick) action matrix is filled, and state features are
 computed only for the sampled ticks.
 
+CORRECTED SEMANTICS (audit 2026-12-28, docs/AUDIT_RU.md): datasets/results
+in this repo predate these fixes, so retraining on a freshly built dataset
+is NOT bit-identical to the historical runs -- that is intentional:
+
+* action deltas are causal: act[t] holds view[t]-view[t-1] (the old code
+  stored view[t+1]-view[t] at t, leaking one future tick into hist);
+* state layout matches common.state_feature_names(): grenade flags live at
+  indices 26..30 and the enemy block starts at 31 (the old code wrote
+  grenades at 23..27, overwriting wpn_knife/grnade/other one-hot slots and
+  shifting every enemy feature by 3, leaving indices 88..90 always zero);
+* enemy relative features are other-minus-self (the old code used
+  self-minus-other, flipping dx/dy/dz, the bearing and in_fov).
+
+plugin/features.py reproduces the old ("legacy") layout on purpose so the
+shipped checkpoint keeps working; use layout="fixed" with retrained models.
+
 Output (data/ds_<name>/dataset.npz):
     ctx  : float32 [N, STATE_DIM]            state of the player at tick t
     hist : float32 [N, HIST_LEN, ACTION_DIM]  actions at t-HIST_LEN+1 .. t
@@ -37,7 +53,7 @@ S_WEAPON, S_HE, S_FLASH, S_SMOKE, S_MOLOTOV, S_DECOY = 18, 19, 20, 21, 22, 23
 S_NF = 24
 
 RAW_COLS = [
-    "tick", "steamid", "X", "Y", "Z", "velocity_X", "velocity_Y",
+    "tick", "steamid", "name", "X", "Y", "Z", "velocity_X", "velocity_Y",
     "velocity_Z", "pitch", "yaw", "health", "armor_value", "has_helmet",
     "has_defuser", "duck_amount", "is_walking", "is_airborne", "is_alive",
     "team_num", "active_weapon_name", "inventory", "is_scoped",
@@ -54,22 +70,43 @@ def _parts(raw_dir: str) -> list[str]:
     return files
 
 
+def _player_keys(df) -> list:
+    """Player identity per row.
+
+    Humans are keyed by steamid. Bots in GOTV/practice demos share
+    steamid 0 (keying by steamid would collapse all bots into one player),
+    so they are keyed by name instead: ("bot", <name>).
+    """
+    sid = df["steamid"].to_numpy()
+    if "name" in df.columns:
+        nm = df["name"].fillna("").astype(str).to_numpy()
+    else:
+        nm = np.full(len(df), "", dtype=object)
+    return [int(s) if int(s) != 0 else ("bot", str(n))
+            for s, n in zip(sid, nm)]
+
+
 def load_meta(raw_dir: str):
-    players: dict[int, int] = {}
+    players: dict = {}
     tmax = 0
     for f in _parts(raw_dir):
-        df = pd.read_parquet(f, columns=["tick", "steamid"])
+        cols = ["tick", "steamid"] + (["name"] if _has_col(f, "name") else [])
+        df = pd.read_parquet(f, columns=cols)
         if len(df):
             tmax = max(tmax, int(df["tick"].max()))
-            for sid in df["steamid"].unique():
-                sid = int(sid)
-                if sid not in players:
-                    players[sid] = len(players)
+            for key in _player_keys(df):
+                if key not in players:
+                    players[key] = len(players)
     return players, tmax
 
 
+def _has_col(path: str, col: str) -> bool:
+    import pyarrow.parquet as pq
+    return col in pq.read_schema(path).names
+
+
 def fill_arrays(raw_dir: str, players: dict, tmax: int,
-                sample_ticks: np.ndarray):
+                sample_ticks: np.ndarray, layout: str = "fixed"):
     """One pass over the raw parts.
 
     Returns
@@ -90,7 +127,8 @@ def fill_arrays(raw_dir: str, players: dict, tmax: int,
     for k, f in enumerate(files):
         df = pd.read_parquet(f, columns=RAW_COLS)
         tick = df["tick"].to_numpy(dtype=np.int64)
-        pid = df["steamid"].map(players).to_numpy(dtype=np.int64)
+        pid = np.array([players[k] for k in _player_keys(df)],
+                       dtype=np.int64)
         vx = df["usercmd_viewangle_x"].to_numpy("float32")
         vy = df["usercmd_viewangle_y"].to_numpy("float32")
         act[pid, tick, 0] = vx          # temporary: view angle, diffed below
@@ -137,28 +175,65 @@ def fill_arrays(raw_dir: str, players: dict, tmax: int,
             print(f"[build] {k+1}/{len(files)} parts, {time.time()-t0:.0f}s",
                   flush=True)
 
-    # realised view-angle deltas -> d_pitch / d_yaw
-    vx, vy = act[:, :, 0], act[:, :, 1]
+    # realised view-angle deltas -> d_pitch / d_yaw.
+    # layout="fixed": causal -- act[t] = view[t] - view[t-1] (delta INTO
+    #   tick t), so a history ending at t uses only data available at t.
+    # layout="legacy": historical -- act[t] = view[t+1] - view[t], stored
+    #   at t (leaks one future tick into hist; reproduced only so datasets
+    #   for the shipped checkpoint can be rebuilt bit-identically).
+    # Copies are required either way: act[:, :, 0] is a view, assigning
+    # deltas into it would mutate the source angles.
+    vx = act[:, :, 0].copy()
+    vy = act[:, :, 1].copy()
     dpx = np.full((P, T), np.nan, dtype=np.float32)
     dpy = np.full((P, T), np.nan, dtype=np.float32)
-    dpx[:, :-1] = wrap_deg(vx[:, 1:] - vx[:, :-1])
-    dpy[:, :-1] = wrap_deg(vy[:, 1:] - vy[:, :-1])
-    good = np.isfinite(vx[:, :-1]) & np.isfinite(vx[:, 1:])
-    dpx[:, :-1] = np.where(good, dpx[:, :-1], np.nan)
-    good = np.isfinite(vy[:, :-1]) & np.isfinite(vy[:, 1:])
-    dpy[:, :-1] = np.where(good, dpy[:, :-1], np.nan)
-    act[:, :, 0] = dpx
-    act[:, :, 1] = dpy
-    # a tick is usable only if the player was alive and had a view angle
-    # (dead players and spectators also carry usercmd data in GOTV demos)
-    valid = alive_arr & np.isfinite(vx) & np.isfinite(vy)
+    if layout == "legacy":
+        if T > 1:
+            dpx[:, :-1] = wrap_deg(vx[:, 1:] - vx[:, :-1])
+            dpy[:, :-1] = wrap_deg(vy[:, 1:] - vy[:, :-1])
+            good = np.isfinite(vx[:, :-1]) & np.isfinite(vx[:, 1:])
+            dpx[:, :-1] = np.where(good, dpx[:, :-1], np.nan)
+            good = np.isfinite(vy[:, :-1]) & np.isfinite(vy[:, 1:])
+            dpy[:, :-1] = np.where(good, dpy[:, :-1], np.nan)
+        act[:, :, 0] = dpx
+        act[:, :, 1] = dpy
+        # historical validity mask (computed on the overwritten views,
+        # i.e. delta-finite) -- reproduced for bit-identical legacy sets
+        valid = alive_arr & np.isfinite(dpx) & np.isfinite(dpy)
+    elif layout == "fixed":
+        if T > 1:
+            dpx[:, 1:] = wrap_deg(vx[:, 1:] - vx[:, :-1])
+            dpy[:, 1:] = wrap_deg(vy[:, 1:] - vy[:, :-1])
+            good = np.isfinite(vx[:, 1:]) & np.isfinite(vx[:, :-1])
+            dpx[:, 1:] = np.where(good, dpx[:, 1:], np.nan)
+            good = np.isfinite(vy[:, 1:]) & np.isfinite(vy[:, :-1])
+            dpy[:, 1:] = np.where(good, dpy[:, 1:], np.nan)
+        act[:, :, 0] = dpx
+        act[:, :, 1] = dpy
+        # usable only if alive and both view[t] and view[t-1] exist
+        # (dead players/spectators also carry usercmd data in GOTV demos)
+        prev_ok_x = np.concatenate([np.zeros((P, 1), bool),
+                                    np.isfinite(vx[:, :-1])], axis=1)
+        prev_ok_y = np.concatenate([np.zeros((P, 1), bool),
+                                    np.isfinite(vy[:, :-1])], axis=1)
+        valid = (alive_arr & np.isfinite(vx) & np.isfinite(vy)
+                 & prev_ok_x & prev_ok_y)
+    else:
+        raise ValueError(f"unknown layout {layout!r}")
     for k in range(ACTION_DIM):
         act[:, :, k] = np.where(valid, act[:, :, k], np.nan)
     return act, st
 
 
-def state_features_one(a: np.ndarray) -> np.ndarray:
-    """a: float32 [P, S_NF] state at one tick -> [P, STATE_DIM]."""
+def state_features_one(a: np.ndarray, layout: str = "fixed") -> np.ndarray:
+    """a: float32 [P, S_NF] state at one tick -> [P, STATE_DIM].
+
+    layout="fixed" (default) matches common.state_feature_names().
+    layout="legacy" reproduces the historical shifted/flipped layout so
+    datasets for the shipped checkpoint can be rebuilt bit-identically.
+    """
+    if layout not in ("fixed", "legacy"):
+        raise ValueError(f"unknown layout {layout!r}")
     P = a.shape[0]
     out = np.zeros((P, STATE_DIM), dtype=np.float32)
     alive = a[:, S_ALIVE] > 0.5
@@ -185,15 +260,26 @@ def state_features_one(a: np.ndarray) -> np.ndarray:
     w = np.nan_to_num(a[:, S_WEAPON], nan=7.0).astype(np.int64)
     for c in range(len(WEAPON_CATS)):
         out[:, 18 + c] = (w == c).astype("float32")
-    out[:, 23:28] = np.nan_to_num(
+    # grenade flags follow the weapon one-hot (indices 26..30 in
+    # state_feature_names). The historical code wrote them at 23:28,
+    # overwriting wpn_knife/wpn_grenade/wpn_other and shifting the whole
+    # enemy block by 3 -- layout="fixed" writes 26:31; layout="legacy"
+    # reproduces the historical writes exactly (including the overwrite).
+    gren0 = 23 if layout == "legacy" else 26
+    out[:, gren0:gren0 + 5] = np.nan_to_num(
         a[:, [S_HE, S_FLASH, S_SMOKE, S_MOLOTOV, S_DECOY]])
-    e0 = 28
+    e0 = 28 if layout == "legacy" else 31
     idx = np.where(alive)[0]
     n = len(idx)
     if n < 2:
         return out
     p, v, tm, yw = pos[idx], vel[idx], team[idx], yaw_deg[idx]
-    d = p[:, None, :] - p[None, :, :]
+    # d[i, j]: fixed = p[j]-p[i] (other minus self); legacy = p[i]-p[j]
+    # (historical sign flip of dx/dy/dz, bearing and in_fov)
+    if layout == "legacy":
+        d = p[:, None, :] - p[None, :, :]
+    else:
+        d = p[None, :, :] - p[:, None, :]
     dist = np.sqrt((d ** 2).sum(-1))
     dist = np.where(tm[:, None] == tm[None, :], np.inf, dist)
     np.fill_diagonal(dist, np.inf)
@@ -218,14 +304,17 @@ def state_features_one(a: np.ndarray) -> np.ndarray:
 
 
 def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
-          max_samples: int | None = None, seed: int = 0) -> dict:
+          max_samples: int | None = None, seed: int = 0,
+          layout: str = "fixed") -> dict:
+    if layout not in ("fixed", "legacy"):
+        raise ValueError(f"unknown layout {layout!r}")
     os.makedirs(out_dir, exist_ok=True)
     players, tmax = load_meta(raw_dir)
     P, T = len(players), tmax + 1
     sample_ticks = np.arange(hist_len, T - 1, stride, dtype=np.int64)
     print(f"[build] players={P} ticks={T} sample_ticks={len(sample_ticks)} "
-          f"raw={raw_dir}", flush=True)
-    act, st = fill_arrays(raw_dir, players, tmax, sample_ticks)
+          f"layout={layout} raw={raw_dir}", flush=True)
+    act, st = fill_arrays(raw_dir, players, tmax, sample_ticks, layout)
     print(f"[build] act {act.shape} st {st.shape}", flush=True)
 
     rng = np.random.default_rng(seed)
@@ -236,7 +325,7 @@ def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
         ok = np.isfinite(hist).all(axis=(1, 2))
         if not ok.any():
             continue
-        s = state_features_one(st[:, si, :])
+        s = state_features_one(st[:, si, :], layout)
         ok &= np.isfinite(s).all(axis=1) & (st[:, si, S_ALIVE] > 0.5)
         idx = np.where(ok)[0]
         if len(idx) == 0:
@@ -251,6 +340,11 @@ def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
         if si % 5000 == 0:
             print(f"[build] {si}/{len(sample_ticks)} ticks, {n_kept} samples",
                   flush=True)
+    if not ctx_parts:
+        raise ValueError(
+            f"no valid samples in {raw_dir}: every sampled tick failed the "
+            "alive + finite-history filter (check stride/hist_len and that "
+            "the demo rows carry usercmd view angles)")
     ctx = np.concatenate(ctx_parts).astype("float32")
     hist = np.concatenate(hist_parts).astype("float32")
     tick = np.concatenate(tick_parts).astype(np.int32)
@@ -262,7 +356,8 @@ def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
 
     np.savez(os.path.join(out_dir, "dataset.npz"),
              ctx=ctx, hist=hist, tick=tick, pid=pid, act=act)
-    meta = {"players": players, "tmax": int(tmax), "stride": stride,
+    meta = {"players": {str(k): int(v) for k, v in players.items()},
+            "tmax": int(tmax), "stride": stride, "layout": layout,
             "hist_len": hist_len, "n_samples": int(len(ctx)),
             "state_dim": STATE_DIM, "action_dim": ACTION_DIM}
     with open(os.path.join(out_dir, "meta.json"), "w") as fh:
@@ -278,9 +373,13 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=6)
     ap.add_argument("--max-samples", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--layout", default="fixed", choices=("fixed", "legacy"),
+                    help="fixed: corrected features (default, for new "
+                         "training); legacy: historical shifted/flipped "
+                         "features matching the shipped checkpoint")
     args = ap.parse_args()
     build(args.raw, args.out, args.stride, max_samples=args.max_samples,
-          seed=args.seed)
+          seed=args.seed, layout=args.layout)
 
 
 if __name__ == "__main__":

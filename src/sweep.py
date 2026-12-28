@@ -77,7 +77,9 @@ def main():
     with open(args.config) as fh:
         spec = json.load(fh)
     base = spec["base"]
-    os.makedirs(os.path.dirname(args.summary), exist_ok=True)
+    d = os.path.dirname(args.summary)
+    if d:
+        os.makedirs(d, exist_ok=True)
     stages = list(spec["stages"]) if "all" in args.stages else args.stages
     for st in stages:
         print(f"[sweep] ##### stage {st}", flush=True)

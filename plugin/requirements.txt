@@ -1,0 +1,3 @@
+# Inference sidecar (plugin/inference_server.py) — numpy backend only.
+# The .pt/torch backend additionally needs torch + the repo's src/ package.
+numpy>=1.26

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Build:  dotnet build -c Release
+       Output: bin/Release/net10.0/ClankerPlugin.dll
+       Copy the DLL (and nothing else) into
+       addons/counterstrikesharp/plugins/ClankerPlugin/ on the CS2 server.
+
+       CounterStrikeSharp.API version range: pin Version to the version
+       installed on your server if the floating range misbehaves. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CounterStrikeSharp.API" Version="[1.0.0,2.0.0)" />
+  </ItemGroup>
+</Project>

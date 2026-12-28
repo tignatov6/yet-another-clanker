@@ -86,7 +86,16 @@ def wrap_deg(a):
 
 
 def weapon_cat(name: str) -> str:
-    return WEAPON_MAP.get(str(name).strip().lower(), "other")
+    n = str(name).strip().lower()
+    if n.startswith("weapon_"):  # designer names from some parsers
+        n = n[len("weapon_"):]
+    if n in WEAPON_MAP:
+        return WEAPON_MAP[n]
+    # skin variants (knife_m9_bayonet, knife_karambit, ...) and other
+    # knife-family designer names that the exact table cannot enumerate
+    if n.startswith("knife") or "bayonet" in n:
+        return "knife"
+    return "other"
 
 
 def inventory_flags(inv) -> dict:

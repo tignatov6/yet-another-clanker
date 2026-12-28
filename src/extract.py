@@ -55,8 +55,15 @@ def extract(demo_path: str, out_dir: str, chunk_ticks: int = 8192,
     # demoparser2 clamps an over-wide tick range to the demo length, so one
     # cheap "tick"-only parse gives us both ends of the tick range.
     probe = parser.parse_ticks(wanted_props=["tick"], ticks=range(0, 5_000_000))
+    if len(probe) == 0 or "tick" not in probe.columns \
+            or probe["tick"].isna().all():
+        raise ValueError(
+            f"no ticks parsed from {demo_path} (empty/corrupt demo, or "
+            "demoparser2 could not parse it)")
     tick0 = int(probe["tick"].min())
     tick1 = int(probe["tick"].max())
+    if tick1 < tick0:
+        raise ValueError(f"empty tick range in {demo_path}")
     del probe
     if max_ticks is not None:
         tick1 = min(tick1, tick0 + max_ticks - 1)

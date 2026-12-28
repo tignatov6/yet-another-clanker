@@ -2,10 +2,13 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+plugin/csssharp/bin/
+plugin/csssharp/obj/
 
 # large / regenerable artifacts (see README "Reproducing")
 data/
 *.npz
+!plugin/clanker_gru.npz
 *.parquet
 
 # checkpoints: only the small final GRU checkpoint (485 KB) is tracked

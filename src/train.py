@@ -50,12 +50,27 @@ def make_splits(tick, pid, mode="random", seed=0, frac=(0.8, 0.1, 0.1)):
 
 
 class Normalizer:
+    """Mean/std for ctx and for the action vector.
+
+    `act` may be a full [P, T, A] matrix (legacy behaviour: statistics over
+    every finite row) or a [N, A] matrix of already-filtered finite rows.
+    train() passes train-split rows only -- the historical code computed
+    action statistics over the whole act matrix, i.e. including val/test
+    futures (mild leakage; see docs/AUDIT_RU.md).
+    """
+
     def __init__(self, ctx, act):
         self.ctx_mean = ctx.mean(0)
         self.ctx_std = ctx.std(0) + 1e-6
-        a = act[np.isfinite(act).all(axis=2)]
-        self.act_mean = np.nanmean(a, axis=0)
-        self.act_std = np.nanstd(a, axis=0) + 1e-6
+        a = np.asarray(act)
+        if a.ndim == 3:
+            a = a[np.isfinite(a).all(axis=2)]
+        else:
+            a = a[np.isfinite(a).all(axis=1)]
+        if len(a) == 0:
+            raise ValueError("Normalizer: no finite action rows")
+        self.act_mean = a.mean(0)
+        self.act_std = a.std(0) + 1e-6
 
     def norm_ctx(self, x):
         return (x - self.ctx_mean) / self.ctx_std
@@ -96,10 +111,35 @@ def gather_targets(act, pid, tick, horizon):
 
 
 def buttons_pos_weight(act):
-    a = act[np.isfinite(act).all(axis=2)]
+    """pos_weight from finite action rows: [P,T,A] matrix or [N,A] rows."""
+    a = np.asarray(act)
+    if a.ndim == 3:
+        a = a[np.isfinite(a).all(axis=2)]
+    else:
+        a = a[np.isfinite(a).all(axis=1)]
+    if len(a) == 0:
+        raise ValueError("buttons_pos_weight: no finite action rows")
     p = np.clip(a[:, BUTTON].mean(0), 1e-4, 1 - 1e-4)
     w = np.clip((1 - p) / p, 1.0, 5.0)
     return torch.tensor(w, dtype=torch.float32)
+
+
+def train_action_rows(hist, act, pid, tick, horizon, chunk=50_000):
+    """Finite action rows belonging to the train split (hist + targets).
+
+    Chunked so the [N, H, A] target gather never materialises at once.
+    Used for Normalizer / pos_weight so no val/test future leaks into the
+    training statistics.
+    """
+    rows = []
+    h = hist.reshape(-1, hist.shape[-1])
+    rows.append(h[np.isfinite(h).all(axis=1)])
+    for s in range(0, len(tick), chunk):
+        e = min(s + chunk, len(tick))
+        y = gather_targets(act, pid[s:e], tick[s:e], horizon)
+        y = y.reshape(-1, y.shape[-1])
+        rows.append(y[np.isfinite(y).all(axis=1)])
+    return np.concatenate(rows).astype(np.float32)
 
 
 def loss_fn(pred, tgt, valid, pos_weight, w_num=1.0, w_btn=1.0):
@@ -202,8 +242,11 @@ def train(cfg, data, out_dir, verbose=True):
     if cfg.get("max_eval_samples"):
         va = va[:cfg["max_eval_samples"]]
         te = te[:cfg["max_eval_samples"]]
-    norm = Normalizer(ctx[tr], act)
-    pos_w = buttons_pos_weight(act)
+    # statistics from the train split only (hist rows + train targets);
+    # the historical code used the full act matrix incl. val/test futures
+    act_rows = train_action_rows(hist[tr], act, pid[tr], tick[tr], horizon)
+    norm = Normalizer(ctx[tr], act_rows)
+    pos_w = buttons_pos_weight(act_rows)
 
     model = build_model(cfg["arch"], horizon, hist_len,
                         hidden=cfg.get("hidden", 128),
@@ -300,6 +343,11 @@ def main():
     ap.add_argument("--w-num", type=float, default=1.0)
     ap.add_argument("--w-btn", type=float, default=1.0)
     ap.add_argument("--residual-num", action="store_true")
+    ap.add_argument("--layout", default="fixed", choices=("fixed", "legacy"),
+                    help="feature layout of the dataset (recorded in the "
+                         "checkpoint config so inference can match it; "
+                         "the shipped final checkpoint predates this and "
+                         "is implicitly 'legacy')")
     ap.add_argument("--save-model", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()

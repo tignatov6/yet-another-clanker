@@ -11,6 +11,7 @@
     "max_eval_samples": 15000,
     "split": "random",
     "seed": 0,
+    "layout": "fixed",
     "w_num": 1.0,
     "w_btn": 1.0
   },
