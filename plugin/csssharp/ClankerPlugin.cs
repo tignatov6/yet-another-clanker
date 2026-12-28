@@ -71,6 +71,8 @@ public class ClankerPlugin : BasePlugin
     private readonly Dictionary<int, float[][]> _latest = new();
     private int _tick;
     private int _lastReplyTick = -1;
+    private long _stepsApplied;    // full-mode steps written into bot cmds
+    private long _stepsFallback;   // full-mode ticks left to the bot AI (empty queue)
     private DateTime _lastReplyUtc = DateTime.MinValue;
     private int _errorLogTick = -100;
 
@@ -177,7 +179,9 @@ public class ClankerPlugin : BasePlugin
         Reply(info,
             $"mode={_mode} watch={_watchSlot} tick={_tick} " +
             $"last_reply_tick={_lastReplyTick} reply_age_s={age} " +
-            $"queued_steps={queued} full_hook={(_runCommandHook != null ? "on" : "off")} " +
+            $"queued_steps={queued} applied={Interlocked.Read(ref _stepsApplied)} " +
+            $"fallback={Interlocked.Read(ref _stepsFallback)} " +
+            $"full_hook={(_runCommandHook != null ? "on" : "off")} " +
             $"sidecar=127.0.0.1:{_sidecarPort}");
     }
 
@@ -452,8 +456,12 @@ public class ClankerPlugin : BasePlugin
             lock (_stateLock)
             {
                 if (!_queues.TryGetValue(slot, out var q) || q.Count == 0)
+                {
+                    Interlocked.Increment(ref _stepsFallback);
                     return HookResult.Continue; // no fresh prediction: bot keeps its own command
+                }
                 step = q.Dequeue();
+                Interlocked.Increment(ref _stepsApplied);
                 if (q.Count > 40) q.Clear();
             }
 
