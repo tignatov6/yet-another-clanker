@@ -86,19 +86,97 @@ def _player_keys(df) -> list:
             for s, n in zip(sid, nm)]
 
 
+def _pid_array(df, players: dict) -> np.ndarray:
+    """Vectorized row -> player-index lookup (humans by steamid via unique
+    lookup, bots (steamid 0) by name). Bit-identical to mapping
+    _player_keys(df) through `players`, without a Python loop over rows."""
+    sid = df["steamid"].to_numpy()
+    uniq_sid, inv_sid = np.unique(sid, return_inverse=True)
+    lut = np.array([players.get(int(v), -1) if int(v) != 0 else -1
+                    for v in uniq_sid], dtype=np.int64)
+    pid = lut[inv_sid]
+    bot_mask = sid == 0
+    if bot_mask.any():
+        if "name" in df.columns:
+            nm = df["name"].fillna("").astype(str).to_numpy()
+        else:
+            nm = np.full(len(df), "", dtype=object)
+        uniq_nm, inv_nm = np.unique(nm[bot_mask], return_inverse=True)
+        bot_lut = np.array([players[("bot", str(n))] for n in uniq_nm],
+                           dtype=np.int64)
+        pid[bot_mask] = bot_lut[inv_nm]
+    return pid
+
+
 def load_meta(raw_dir: str):
+    # Player indices follow first-appearance order across parts (as the
+    # historical row-by-row scan did), computed from per-part uniques.
     players: dict = {}
     tmax = 0
     for f in _parts(raw_dir):
         cols = ["tick", "steamid"] + (["name"] if _has_col(f, "name") else [])
         df = pd.read_parquet(f, columns=cols)
-        if len(df):
-            tmax = max(tmax, int(df["tick"].max()))
-            for key in _player_keys(df):
-                if key not in players:
-                    players[key] = len(players)
+        if not len(df):
+            continue
+        tmax = max(tmax, int(df["tick"].max()))
+        sid = df["steamid"].to_numpy()
+        cand = []  # (first row index, player key)
+        nz = sid != 0
+        if nz.any():
+            idxs = np.flatnonzero(nz)
+            u, first = np.unique(sid[nz], return_index=True)
+            cand += [(int(idxs[i]), int(v)) for v, i in zip(u, first)]
+        if (~nz).any():
+            idxs = np.flatnonzero(~nz)
+            if "name" in df.columns:
+                nm = df["name"].fillna("").astype(str).to_numpy()
+            else:
+                nm = np.full(len(df), "", dtype=object)
+            u, first = np.unique(nm[~nz], return_index=True)
+            cand += [(int(idxs[i]), ("bot", str(v))) for v, i in zip(u, first)]
+        for _, key in sorted(cand):
+            if key not in players:
+                players[key] = len(players)
     return players, tmax
 
+
+_CAT_ID_CACHE: dict = {}
+_INV_FLAG_CACHE: dict = {}
+
+
+def _cat_id_for(name, wmap) -> int:
+    v = _CAT_ID_CACHE.get(name)
+    if v is None:
+        v = wmap.get(weapon_cat(name), 7)
+        _CAT_ID_CACHE[name] = v
+    return v
+
+
+def _weapon_cat_ids(series, sel, wmap) -> np.ndarray:
+    """weapon_cat category indices for the selected rows only, via a
+    per-unique-name lookup (identical mapping to .map(weapon_cat).map(wmap))."""
+    names = series.fillna("").astype(str).to_numpy()[sel]
+    uniq, codes = np.unique(names, return_inverse=True)
+    lut = np.array([_cat_id_for(str(u), wmap) for u in uniq], dtype=np.float32)
+    return lut[codes]
+
+
+def _inv_flags(series, sel, st, p_s, t_s) -> None:
+    """Grenade-possession flags for selected rows, via unique-string cache
+    (identical booleans to per-row str.contains over the substring lists)."""
+    inv = series.fillna("").astype(str).str.lower().to_numpy()[sel]
+    uniq, codes = np.unique(inv, return_inverse=True)
+    table = np.zeros((len(uniq), len(GRENADE_KEYWORDS)), dtype=bool)
+    for i, u in enumerate(uniq):
+        got = _INV_FLAG_CACHE.get(u)
+        if got is None:
+            got = tuple(any(kw.lower() in u for kw in GRENADE_KEYWORDS[key])
+                        for key in GRENADE_KEYWORDS)
+            _INV_FLAG_CACHE[u] = got
+        table[i] = got
+    flags = table[codes]
+    for j in range(len(GRENADE_KEYWORDS)):
+        st[p_s, t_s, S_HE + j] = flags[:, j].astype("float32")
 
 def _has_col(path: str, col: str) -> bool:
     import pyarrow.parquet as pq
@@ -125,10 +203,13 @@ def fill_arrays(raw_dir: str, players: dict, tmax: int,
     files = _parts(raw_dir)
     t0 = time.time()
     for k, f in enumerate(files):
-        df = pd.read_parquet(f, columns=RAW_COLS)
+        avail = [c for c in RAW_COLS if _has_col(f, c)]
+        df = pd.read_parquet(f, columns=avail)
+        for c in RAW_COLS:
+            if c not in df.columns:
+                df[c] = np.nan
         tick = df["tick"].to_numpy(dtype=np.int64)
-        pid = np.array([players[k] for k in _player_keys(df)],
-                       dtype=np.int64)
+        pid = _pid_array(df, players)
         vx = df["usercmd_viewangle_x"].to_numpy("float32")
         vy = df["usercmd_viewangle_y"].to_numpy("float32")
         act[pid, tick, 0] = vx          # temporary: view angle, diffed below
@@ -163,17 +244,10 @@ def fill_arrays(raw_dir: str, players: dict, tmax: int,
             st[p_s, t_s, S_ALIVE] = g("is_alive")
             st[p_s, t_s, S_TEAM] = g("team_num")
             st[p_s, t_s, S_SCOPED] = g("is_scoped")
-            wcat = df["active_weapon_name"].fillna("").map(weapon_cat)
-            st[p_s, t_s, S_WEAPON] = wcat.map(wmap).fillna(7.0).to_numpy("float32")[sel]
-            inv = df["inventory"].fillna("").astype(str).str.lower()
-            for j, key in enumerate(GRENADE_KEYWORDS):
-                mask = np.zeros(len(df), dtype=bool)
-                for kwx in GRENADE_KEYWORDS[key]:
-                    mask |= inv.str.contains(kwx.lower(), regex=False).to_numpy()
-                st[p_s, t_s, S_HE + j] = mask.astype("float32")[sel]
-        if k % 10 == 0:
-            print(f"[build] {k+1}/{len(files)} parts, {time.time()-t0:.0f}s",
-                  flush=True)
+            st[p_s, t_s, S_WEAPON] = _weapon_cat_ids(df["active_weapon_name"], sel, wmap)
+            _inv_flags(df["inventory"], sel, st, p_s, t_s)
+        print(f"[build] part {k+1}/{len(files)}, {time.time()-t0:.0f}s",
+              flush=True)
 
     # realised view-angle deltas -> d_pitch / d_yaw.
     # layout="fixed": causal -- act[t] = view[t] - view[t-1] (delta INTO
@@ -303,6 +377,82 @@ def state_features_one(a: np.ndarray, layout: str = "fixed") -> np.ndarray:
     return out
 
 
+def _state_features_batch(a: np.ndarray, layout: str = "fixed") -> np.ndarray:
+    """a: float32 [B, P, S_NF] -> [B, P, STATE_DIM].
+
+    Vectorized twin of state_features_one (bit-identical output; the
+    per-tick loop called it ~7x per 10k sample ticks on tiny [10, 24]
+    arrays, which dominated build time). Dead self rows keep zero enemy
+    features via the alive mask, matching the compacted per-tick code.
+    """
+    if layout not in ("fixed", "legacy"):
+        raise ValueError(f"unknown layout {layout!r}")
+    B, P, _ = a.shape
+    out = np.zeros((B, P, STATE_DIM), dtype=np.float32)
+    alive = a[:, :, S_ALIVE] > 0.5
+    pos = a[:, :, [S_X, S_Y, S_Z]]
+    vel = a[:, :, [S_VX, S_VY, S_VZ]]
+    yaw_deg = a[:, :, S_VY_ANG]
+    team = a[:, :, S_TEAM]
+    out[:, :, 0:3] = np.nan_to_num(pos)
+    out[:, :, 3:6] = np.nan_to_num(vel)
+    pitch = np.radians(np.nan_to_num(a[:, :, S_VX_ANG]))
+    yaw = np.radians(np.nan_to_num(yaw_deg))
+    out[:, :, 6] = np.sin(pitch)
+    out[:, :, 7] = np.cos(pitch)
+    out[:, :, 8] = np.sin(yaw)
+    out[:, :, 9] = np.cos(yaw)
+    out[:, :, 10] = np.nan_to_num(a[:, :, S_HEALTH])
+    out[:, :, 11] = np.nan_to_num(a[:, :, S_ARMOR])
+    out[:, :, 12] = np.nan_to_num(a[:, :, S_HELMET])
+    out[:, :, 13] = np.nan_to_num(a[:, :, S_DEFUSER])
+    out[:, :, 14] = np.nan_to_num(a[:, :, S_DUCK])
+    out[:, :, 15] = np.nan_to_num(a[:, :, S_WALK])
+    out[:, :, 16] = np.nan_to_num(a[:, :, S_AIR])
+    out[:, :, 17] = np.nan_to_num(a[:, :, S_SCOPED])
+    w = np.nan_to_num(a[:, :, S_WEAPON], nan=7.0).astype(np.int64)
+    for c in range(len(WEAPON_CATS)):
+        out[:, :, 18 + c] = (w == c).astype("float32")
+    gren0 = 23 if layout == "legacy" else 26
+    out[:, :, gren0:gren0 + 5] = np.nan_to_num(
+        a[:, :, [S_HE, S_FLASH, S_SMOKE, S_MOLOTOV, S_DECOY]])
+    e0 = 28 if layout == "legacy" else 31
+    k = min(MAX_ENEMIES, P - 1)
+    if k <= 0:
+        return out
+    if layout == "legacy":
+        d = pos[:, :, None, :] - pos[:, None, :, :]
+    else:
+        d = pos[:, None, :, :] - pos[:, :, None, :]
+    dist = np.sqrt((d ** 2).sum(-1))
+    same_team = team[:, :, None] == team[:, None, :]
+    dist = np.where(same_team, np.inf, dist)
+    _ip = np.arange(P)
+    dist[:, _ip, _ip] = np.inf
+    dist = np.where(alive[:, None, :], dist, np.inf)  # dead targets excluded
+    nearest = np.argsort(dist, axis=2)[:, :, :k]
+    health_all = a[:, :, S_HEALTH]
+    for slot in range(k):
+        j = nearest[:, :, slot]
+        dd = np.take_along_axis(dist, j[:, :, None], axis=2)[:, :, 0]
+        has = np.isfinite(dd) & alive
+        dxyz = np.take_along_axis(d, j[:, :, None, None], axis=2)[:, :, 0, :]
+        brg = np.radians(wrap_deg(
+            np.degrees(np.arctan2(dxyz[:, :, 1], dxyz[:, :, 0])) - yaw_deg))
+        health_j = np.take_along_axis(health_all, j, axis=1)
+        team_j = np.take_along_axis(team, j, axis=1)
+        vx_j = np.take_along_axis(vel[:, :, 0], j, axis=1)
+        vy_j = np.take_along_axis(vel[:, :, 1], j, axis=1)
+        vals = [dxyz[:, :, 0], dxyz[:, :, 1], dxyz[:, :, 2], dd,
+                np.sin(brg), np.cos(brg),
+                np.nan_to_num(health_j), np.ones_like(dd),
+                (team_j == 3).astype("float32"),
+                (np.abs(np.degrees(brg)) < FOV_DEG / 2).astype("float32"),
+                vx_j - vel[:, :, 0], vy_j - vel[:, :, 1]]
+        for c, val in enumerate(vals):
+            out[:, :, e0 + slot * 12 + c] = np.where(has, val, 0.0)
+    return out
+
 def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
           max_samples: int | None = None, seed: int = 0,
           layout: str = "fixed") -> dict:
@@ -318,28 +468,41 @@ def build(raw_dir: str, out_dir: str, stride: int = 6, hist_len: int = HIST_LEN,
     print(f"[build] act {act.shape} st {st.shape}", flush=True)
 
     rng = np.random.default_rng(seed)
+    # finite-history mask for every tick at once (cumulative bad-tick counts):
+    # hist_ok[p, t] iff act[p, t-hist_len+1 .. t] is fully finite
+    _fin = np.isfinite(act).all(axis=2)
+    _cum = np.zeros((P, T + 1), dtype=np.int32)
+    np.cumsum(~_fin, axis=1, out=_cum[:, 1:])
+    hist_ok = np.zeros((P, T), dtype=bool)
+    if T >= hist_len:
+        hist_ok[:, hist_len - 1:] = (_cum[:, hist_len:]
+                                     - _cum[:, :T - hist_len + 1]) == 0
     ctx_parts, hist_parts, tick_parts, pid_parts = [], [], [], []
     n_kept = 0
-    for si, t in enumerate(sample_ticks):
-        hist = act[:, t - hist_len + 1:t + 1, :]
-        ok = np.isfinite(hist).all(axis=(1, 2))
-        if not ok.any():
-            continue
-        s = state_features_one(st[:, si, :], layout)
-        ok &= np.isfinite(s).all(axis=1) & (st[:, si, S_ALIVE] > 0.5)
-        idx = np.where(ok)[0]
-        if len(idx) == 0:
-            continue
-        ctx_parts.append(s[idx])
-        hist_parts.append(hist[idx])
-        tick_parts.append(np.full(len(idx), t, dtype=np.int32))
-        pid_parts.append(idx.astype(np.int8))
-        n_kept += len(idx)
+    t_loop = time.time()
+    _B = 512
+    for start in range(0, len(sample_ticks), _B):
+        _si = sample_ticks[start:start + _B]
+        s_batch = _state_features_batch(
+            st[:, start:start + _B, :].transpose(1, 0, 2), layout)
+        for bi, t in enumerate(_si):
+            si = start + bi
+            ok = (hist_ok[:, t] & np.isfinite(s_batch[bi]).all(axis=1)
+                  & (st[:, si, S_ALIVE] > 0.5))
+            idx = np.where(ok)[0]
+            if len(idx):
+                ctx_parts.append(s_batch[bi][idx])
+                hist_parts.append(act[idx, t - hist_len + 1:t + 1, :])
+                tick_parts.append(np.full(len(idx), t, dtype=np.int32))
+                pid_parts.append(idx.astype(np.int8))
+                n_kept += len(idx)
+            if max_samples and n_kept >= max_samples:
+                break
+            if si % 5000 == 0:
+                print(f"[build] {si}/{len(sample_ticks)} ticks, {n_kept} samples, "
+                      f"{time.time() - t_loop:.0f}s", flush=True)
         if max_samples and n_kept >= max_samples:
             break
-        if si % 5000 == 0:
-            print(f"[build] {si}/{len(sample_ticks)} ticks, {n_kept} samples",
-                  flush=True)
     if not ctx_parts:
         raise ValueError(
             f"no valid samples in {raw_dir}: every sampled tick failed the "
